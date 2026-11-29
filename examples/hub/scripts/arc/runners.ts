@@ -10,7 +10,7 @@ import type { PushRun } from "./workflows";
 import type { Workflow } from "./workflow-file";
 
 type Job = { push: PushRun; jobId: string; planId: string; acquired: boolean; expires: number };
-type Runner = { id: number; name: string; labels: string[]; token: string; created: number; seen: number; session?: string; job?: Job; done?: boolean };
+type Runner = { id: number; name: string; labels: string[]; token: string; created: number; seen: number; session?: string; job?: Job; done?: { jobId: string; planId: string } };
 type Row = {
   id: number; ref: string; sha: string; path: string; workflow: string | null; status: string;
   created: number | null; runner_id: number | null; runner_name: string | null;
@@ -239,7 +239,7 @@ export function registeredRunners(app: Hono, origin: string, repoId: string, opt
     const { job } = calling(c)!;
     const request = await c.req.json();
     if (!job || request.jobMessageId !== job.jobId) return c.json(inactiveLease, 404);
-    if (job.acquired) return c.json({ source: "actions-run-service", code: 409, message: "Job already acquired" }, 409);
+    // Only this runner holds the credential: asking again, after a lost answer, gets the same job.
     job.acquired = true;
     return c.json(jobMessage(origin, repo, {
       id: job.push.id, jobId: job.jobId, planId: job.planId, stepId: "", token: calling(c)!.token, expected: "success", push: job.push,
@@ -259,11 +259,17 @@ export function registeredRunners(app: Hono, origin: string, repoId: string, opt
     const result = await c.req.json();
     if (!["succeeded", "succeededWithIssues", "failed", "canceled", "skipped", "abandoned"].includes(result.conclusion))
       return c.body(null, 400);
-    if (!runner.job || result.jobId !== runner.job.jobId || result.planId !== runner.job.planId) return c.body(null, 409);
-    options.source.finish(runner.job.push, result.conclusion, JSON.stringify(result.stepResults ?? []));
-    console.info("Completed", runner.job.push.sha, result.conclusion, "on runner", runner.id, runner.name);
+    // A result that was recorded is acknowledged again if the first answer was lost.
+    if (runner.done && result.jobId === runner.done.jobId && result.planId === runner.done.planId) return c.json({});
+    const job = runner.job;
+    if (!job || result.jobId !== job.jobId || result.planId !== job.planId) return c.body(null, 409);
     runner.job = undefined;
-    runner.done = true;
+    if (!options.source.finish(job.push, result.conclusion, JSON.stringify(result.stepResults ?? []))) {
+      runners.delete(runner.id);
+      return c.json(inactiveLease, 404);
+    }
+    console.info("Completed", job.push.sha, result.conclusion, "on runner", runner.id, runner.name);
+    runner.done = { jobId: job.jobId, planId: job.planId };
     return c.json({});
   });
   app.post("/actions/build/:plan/jobs/:job/runnerresolve/actions", async c => {

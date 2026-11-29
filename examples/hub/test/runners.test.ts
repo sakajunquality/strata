@@ -89,12 +89,13 @@ test("a controller finds a queued job, registers a runner for it, and the runner
   expect((await call("POST", "/broker/acquirejob", runner, { jobMessageId: "other" })).status).toBe(404);
   const message = await (await call("POST", "/broker/acquirejob", runner, { jobMessageId: jobId })).json();
   expect(message.steps[0].inputs.map[0].value).toBe("echo ok");
-  expect((await call("POST", "/broker/acquirejob", runner, { jobMessageId: jobId })).status).toBe(409);
+  expect((await (await call("POST", "/broker/acquirejob", runner, { jobMessageId: jobId })).json()).jobId).toBe(jobId);
   const running = await (await call("GET", `${actions}/jobs/${first.id}`, owner.authorization)).json();
   expect(running).toMatchObject({ status: "in_progress", runner_id: registration.runner.id, runner_name: "jit-1" });
   const identity = { planId: message.plan.planId, jobId };
   expect((await call("POST", "/broker/renewjob", runner, identity)).status).toBe(200);
   expect((await call("POST", "/broker/completejob", runner, { ...identity, conclusion: "succeeded" })).status).toBe(200);
+  expect((await call("POST", "/broker/completejob", runner, { ...identity, conclusion: "failed" })).status).toBe(200);
   expect((await call("DELETE", "/broker/session", runner)).status).toBe(204);
 
   // The runner went with its job; what it ran stays on record.
@@ -107,6 +108,12 @@ test("a controller finds a queued job, registers a runner for it, and the runner
   // Neither is a run taken that does not say which labels it needs, as those queued for a scale set once did not.
   db.run("INSERT INTO arc_runs(repo_id,cursor,ref,sha,path,workflow,status) VALUES(?,'old','refs/heads/main','old','old.yml',?,'queued')",
     [repo, JSON.stringify({ name: "Old", job: "old", steps: [{ run: "true" }] })]);
+  // A scale set takes neither of the runs queued for other labels, only the one that names none.
+  expect(pushQueue(repo, "probe-set").claim()?.path).toBe("old.yml");
+  db.run("UPDATE arc_runs SET status='succeeded',checkout_hash=NULL WHERE repo_id=? AND path='old.yml'", [repo]);
+  expect(pushQueue(repo, "probe-set").claim()).toBeNull();
+  expect(pushQueue(repo, "small").claim()?.sha).toBe("b".repeat(40));
+  db.run("UPDATE arc_runs SET status='queued',checkout_hash=NULL WHERE repo_id=? AND sha=?", [repo, "b".repeat(40)]);
   // A runner without the label the remaining job asks for is given nothing, and can be removed.
   const idle = await (await register("jit-2", ["gpu"])).json();
   const idleRunner = "Bearer " + decode(decode(idle.encoded_jit_config)[".credentials"]).data.token;

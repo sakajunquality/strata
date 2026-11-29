@@ -60,11 +60,11 @@ export function pushSource(id: string, repository: string, scaleSet?: string) {
     setTimeout(tick, 1000);
   };
   void tick();
-  return pushQueue(id);
+  return pushQueue(id, scaleSet);
 }
 
 /** The queued runs of one repository, without following its pushes. */
-export function pushQueue(id: string) {
+export function pushQueue(id: string, scaleSet?: string) {
   // An abandoned job's checkout credential also expires at the end of its lease.
   const expire = () => {
     db.run("UPDATE arc_runs SET status='interrupted',checkout_hash=NULL WHERE repo_id=? AND status='running' AND COALESCE(lease_until,expires)<=?", [id, now()]);
@@ -94,20 +94,25 @@ export function pushQueue(id: string) {
           "UPDATE arc_runs SET status='running',checkout_hash=?,expires=?,runner_id=?,runner_name=? WHERE id=? AND status='queued' RETURNING id,sha,ref,path,workflow"
         ).get(hash, now() + 900, runner.id, runner.name, match.id) : null;
       } else {
-        row = db.query<Row, [string, number, string, string]>(`
+        // Runs that registered runners were queued for may ask for other labels: those are not the scale set's.
+        row = db.query<Row, [string, number, string, string | null, string]>(`
           UPDATE arc_runs SET status='running',checkout_hash=?,expires=? WHERE id=(
             SELECT id FROM arc_runs WHERE repo_id=? AND status='queued'
+            AND (json_extract(workflow,'$.labels') IS NULL OR json_extract(workflow,'$.labels')=json_array(?))
             AND NOT EXISTS (SELECT 1 FROM arc_runs WHERE repo_id=? AND status='running') ORDER BY id LIMIT 1
           ) RETURNING id,sha,ref,path,workflow
-        `).get(hash, now() + 900, id, id);
+        `).get(hash, now() + 900, id, scaleSet ?? null, id);
       }
       return row && { ...row, definition: JSON.parse(row.workflow), checkout, gitUrl: config.strataPublicUrl };
     },
     renew(run: PushRun, until: number) {
       return db.run("UPDATE arc_runs SET lease_until=? WHERE id=? AND status='running' AND COALESCE(lease_until,expires)>?", [until, run.id, now()]).changes === 1;
     },
+    /** Whether the result was recorded: not if the lease ran out first. */
     finish(run: PushRun, status: string, detail: string) {
-      db.run("UPDATE arc_runs SET status=?, detail=?,checkout_hash=NULL WHERE id=? AND status='running'", [status, detail, run.id]);
+      // An interruption is recorded whenever the job still runs; any other result only within its lease.
+      return db.run("UPDATE arc_runs SET status=?, detail=?,checkout_hash=NULL WHERE id=? AND status='running' AND (?='interrupted' OR COALESCE(lease_until,expires)>?)",
+        [status, detail, run.id, status, now()]).changes === 1;
     },
   };
 }
