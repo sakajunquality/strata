@@ -12,9 +12,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p strata-server && cp target/release/strata /strata
 
-FROM debian:bookworm-slim
-# Certificates for object storage and managed databases over TLS.
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+# Distroless: glibc and libgcc for the binary (built on bookworm, so the same
+# glibc as debian12), plus the CA certificates rustls reads for object storage
+# and managed databases over TLS. No shell or package manager. SQLite is
+# bundled into the binary, so nothing else is needed at run time.
+FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=build /strata /usr/local/bin/strata
 USER 65532:65532
 EXPOSE 8080
