@@ -65,7 +65,13 @@ export function pushSource(id: string, repository: string, scaleSet?: string) {
 
 /** The queued runs of one repository, without following its pushes. */
 export function pushQueue(id: string) {
+  // An abandoned job's checkout credential also expires at the end of its lease.
+  const expire = () => {
+    db.run("UPDATE arc_runs SET status='interrupted',checkout_hash=NULL WHERE repo_id=? AND status='running' AND COALESCE(lease_until,expires)<=?", [id, now()]);
+  };
   return {
+    /** Marks the running jobs whose lease ran out as interrupted. */
+    expire,
     /**
      * The oldest queued run. A scale set takes one at a time; a registered
      * runner takes the oldest whose labels it all carries, beside other runners.
@@ -73,8 +79,7 @@ export function pushQueue(id: string) {
     claim(runner?: Claimant): PushRun | null {
       const checkout = "strata_job_" + crypto.randomUUID();
       const hash = new Bun.CryptoHasher("sha256").update(checkout).digest("hex");
-      // An abandoned job's checkout credential also expires at the end of its lease.
-      db.run("UPDATE arc_runs SET status='interrupted',checkout_hash=NULL WHERE repo_id=? AND status='running' AND COALESCE(lease_until,expires)<=?", [id, now()]);
+      expire();
       type Row = { id: number; sha: string; ref: string; path: string; workflow: string };
       let row: Row | null;
       if (runner) {

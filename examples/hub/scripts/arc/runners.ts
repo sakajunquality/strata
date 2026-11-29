@@ -10,7 +10,7 @@ import type { PushRun } from "./workflows";
 import type { Workflow } from "./workflow-file";
 
 type Job = { push: PushRun; jobId: string; planId: string; acquired: boolean; expires: number };
-type Runner = { id: number; name: string; labels: string[]; token: string; seen: number; session?: string; job?: Job; done?: boolean };
+type Runner = { id: number; name: string; labels: string[]; token: string; created: number; seen: number; session?: string; job?: Job; done?: boolean };
 type Row = {
   id: number; ref: string; sha: string; path: string; workflow: string | null; status: string;
   created: number | null; runner_id: number | null; runner_name: string | null;
@@ -38,14 +38,19 @@ export function registeredRunners(app: Hono, origin: string, repoId: string, opt
   // Above every runner a past process recorded, so that an id names one runner only.
   let sequence = db.query<{ last: number | null }, []>("SELECT MAX(runner_id) AS last FROM arc_runs").get()?.last ?? 0;
 
-  /** Forgets runners whose job lease ran out, that finished, or that never came for a job. */
+  /**
+   * Forgets runners whose job lease ran out, that finished, or that took no job
+   * within the hour, however often they asked. Leases of jobs whose runner a
+   * past process registered run out in the database alone.
+   */
   function sweep() {
+    options.source.expire();
     const time = Date.now();
     for (const runner of runners.values()) {
       if (runner.job && time >= runner.job.expires * 1000) {
         options.source.finish(runner.job.push, "interrupted", "Runner lease expired");
         runners.delete(runner.id);
-      } else if (runner.done ? time - runner.seen >= 60_000 : !runner.job && time - runner.seen >= idleSeconds * 1000) {
+      } else if (runner.done ? time - runner.seen >= 60_000 : !runner.job && time - runner.created >= idleSeconds * 1000) {
         runners.delete(runner.id);
       }
     }
@@ -60,11 +65,15 @@ export function registeredRunners(app: Hono, origin: string, repoId: string, opt
   // An access token of the hub stands where GitHub takes a personal access or installation token.
   const error = (c: Context, status: 400 | 403 | 404 | 409 | 422, message: string) => c.json({ message, status: String(status) }, status);
   function access(c: Context) {
+    // Read again each time: the repository may have been made private, renamed or removed since.
+    const current = repoById(repoId);
+    if (!current || `${current.owner_name}/${current.name}` !== repo) return "none";
     const user = apiUser(c.req.header("authorization")?.replace(/^token /i, "Bearer "));
-    return permission(repository!, user?.id ?? null);
+    return permission(current, user?.id ?? null);
   }
   app.use(`${base}/*`, async (c, next) => {
     const granted = access(c);
+    sweep();
     // As GitHub does, a repository the caller cannot see is not said to exist.
     if (!canRead(granted)) return error(c, 404, "Not Found");
     if (c.req.path.startsWith(`${base}/runners`) && granted !== "admin") return error(c, 403, "Must have admin rights to Repository.");
@@ -150,13 +159,14 @@ export function registeredRunners(app: Hono, origin: string, repoId: string, opt
         !labels.every(label => typeof label === "string" && /^[\w.-]{1,64}$/.test(label))) {
       return error(c, 422, "Expected a name, runner_group_id 1 and between 1 and 100 labels");
     }
+    const token = await new SignJWT({}).setSubject(name).setJti(crypto.randomUUID()).setIssuedAt()
+      .setProtectedHeader({ alg: "HS256" }).sign(signingKey);
+    // Checked and registered without a pause between, so that two requests cannot both pass.
     const current = listed();
     if (current.some(runner => runner.name === name)) return error(c, 409, "Already exists - A runner with the name " + name + " already exists.");
     if (current.length >= maxRunners) return error(c, 422, "Too many registered runners");
     const id = ++sequence;
-    const token = await new SignJWT({}).setSubject(String(id)).setJti(crypto.randomUUID()).setIssuedAt()
-      .setProtectedHeader({ alg: "HS256" }).sign(signingKey);
-    const runner: Runner = { id, name, token, labels: [...new Set(["self-hosted", ...labels as string[]])], seen: Date.now() };
+    const runner: Runner = { id, name, token, labels: [...new Set(["self-hosted", ...labels as string[]])], created: Date.now(), seen: Date.now() };
     runners.set(id, runner);
     const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64");
     const settings = {

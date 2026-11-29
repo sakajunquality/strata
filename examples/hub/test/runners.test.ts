@@ -1,5 +1,5 @@
 // The GitHub-compatible runner API, driven as a controller and then as the runner it registered.
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Hono } from "hono";
 
 process.env.HUB_DB = ":memory:";
@@ -122,4 +122,36 @@ test("anyone may read the runs of a public repository, but only its admins manag
   expect((await call("GET", `${actions}/runners`, stranger.authorization)).status).toBe(403);
   expect((await call("POST", `${actions}/runners/generate-jitconfig`, stranger.authorization, { name: "x", labels: ["small"], runner_group_id: 1 })).status).toBe(403);
   expect((await call("GET", `${actions}/runners`, owner.authorization)).status).toBe(200);
+});
+
+test("permissions, leases and registrations are checked as they stand, not as they stood", async () => {
+  const repo = repository("shifting", 0);
+  const call = service(repo);
+  const actions = "/api/v3/repos/jit-owner/shifting/actions";
+  queue(repo, "d", "small");
+  expect((await call("GET", `${actions}/runs`)).status).toBe(200);
+  db.run("UPDATE repos SET private=1 WHERE id=?", [repo]);
+  expect((await call("GET", `${actions}/runs`)).status).toBe(404);
+
+  // A job whose runner an earlier process registered: nobody here holds its lease.
+  db.run("UPDATE arc_runs SET status='running',expires=? WHERE repo_id=?", [now() - 1, repo]);
+  const runs = await (await call("GET", `${actions}/runs`, owner.authorization)).json();
+  expect(runs.workflow_runs[0]).toMatchObject({ status: "completed", conclusion: "cancelled" });
+
+  const register = (name: string) => call("POST", `${actions}/runners/generate-jitconfig`, owner.authorization, { name, labels: ["none"], runner_group_id: 1 });
+  const both = await Promise.all([register("twin"), register("twin")]);
+  expect(both.map(response => response.status).sort()).toEqual([201, 409]);
+
+  // Asking for work does not keep a runner that is never given any.
+  const registration = await both.find(response => response.ok)!.json();
+  const runner = "Bearer " + decode(decode(registration.encoded_jit_config)[".credentials"]).data.token;
+  const start = Date.now();
+  const clock = spyOn(Date, "now").mockReturnValue(start + 59 * 60_000);
+  try {
+    expect((await call("GET", "/broker/message", runner)).status).toBe(202);
+    clock.mockReturnValue(start + 61 * 60_000);
+    expect((await call("GET", "/broker/message", runner)).status).toBe(401);
+  } finally {
+    clock.mockRestore();
+  }
 });
