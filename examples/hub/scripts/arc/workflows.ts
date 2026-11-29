@@ -7,11 +7,13 @@ import { parseWorkflow, readWorkflow, type Workflow } from "./workflow-file";
 
 export type PushRun = { id: number; sha: string; ref: string; path: string; definition: Workflow; checkout: string; gitUrl: string };
 
-export function pushSource(id: string, repository: string, scaleSet: string) {
+export type Claimant = { id: number; name: string; labels: string[] };
+
+export function pushSource(id: string, repository: string, scaleSet?: string) {
   const registered = repoById(id);
   if (!registered || repository !== `${registered.owner_name}/${registered.name}`) throw Error("ARC repository ID does not match the Hub repository");
   const cursorKey = "arc_cursor_" + id;
-  const add = db.prepare("INSERT OR IGNORE INTO arc_runs(repo_id,cursor,ref,sha,path,workflow,status,detail) VALUES(?,?,?,?,?,?,?,?)");
+  const add = db.prepare("INSERT OR IGNORE INTO arc_runs(repo_id,cursor,ref,sha,path,workflow,status,detail,created) VALUES(?,?,?,?,?,?,?,?,?)");
   async function record(event: StrataEvent) {
     const rows: [string, string, string, string | null, string, string | null][] = [];
     if (event.repo === id && event.event?.type === "push") {
@@ -45,7 +47,7 @@ export function pushSource(id: string, repository: string, scaleSet: string) {
       }
     }
     db.transaction(() => {
-      for (const row of rows) add.run(id, event.cursor, ...row);
+      for (const row of rows) add.run(id, event.cursor, ...row, now());
       db.run("INSERT OR REPLACE INTO state(key,value) VALUES(?,?)", [cursorKey, event.cursor]);
     })();
   }
@@ -58,18 +60,38 @@ export function pushSource(id: string, repository: string, scaleSet: string) {
     setTimeout(tick, 1000);
   };
   void tick();
+  return pushQueue(id);
+}
+
+/** The queued runs of one repository, without following its pushes. */
+export function pushQueue(id: string) {
   return {
-    claim(): PushRun | null {
+    /**
+     * The oldest queued run. A scale set takes one at a time; a registered
+     * runner takes the oldest whose labels it all carries, beside other runners.
+     */
+    claim(runner?: Claimant): PushRun | null {
       const checkout = "strata_job_" + crypto.randomUUID();
       const hash = new Bun.CryptoHasher("sha256").update(checkout).digest("hex");
       // An abandoned job's checkout credential also expires at the end of its lease.
       db.run("UPDATE arc_runs SET status='interrupted',checkout_hash=NULL WHERE repo_id=? AND status='running' AND COALESCE(lease_until,expires)<=?", [id, now()]);
-      const row = db.query<{ id: number; sha: string; ref: string; path: string; workflow: string }, [string, number, string, string]>(`
-        UPDATE arc_runs SET status='running',checkout_hash=?,expires=? WHERE id=(
-          SELECT id FROM arc_runs WHERE repo_id=? AND status='queued'
-          AND NOT EXISTS (SELECT 1 FROM arc_runs WHERE repo_id=? AND status='running') ORDER BY id LIMIT 1
-        ) RETURNING id,sha,ref,path,workflow
-      `).get(hash, now() + 900, id, id);
+      type Row = { id: number; sha: string; ref: string; path: string; workflow: string };
+      let row: Row | null;
+      if (runner) {
+        const carried = new Set(runner.labels.map(label => label.toLowerCase()));
+        const queued = db.query<Row, [string]>("SELECT id,sha,ref,path,workflow FROM arc_runs WHERE repo_id=? AND status='queued' ORDER BY id").all(id);
+        const match = queued.find(run => ((JSON.parse(run.workflow) as Workflow).labels ?? []).every(label => carried.has(label.toLowerCase())));
+        row = match ? db.query<Row, [string, number, number, string, number]>(
+          "UPDATE arc_runs SET status='running',checkout_hash=?,expires=?,runner_id=?,runner_name=? WHERE id=? AND status='queued' RETURNING id,sha,ref,path,workflow"
+        ).get(hash, now() + 900, runner.id, runner.name, match.id) : null;
+      } else {
+        row = db.query<Row, [string, number, string, string]>(`
+          UPDATE arc_runs SET status='running',checkout_hash=?,expires=? WHERE id=(
+            SELECT id FROM arc_runs WHERE repo_id=? AND status='queued'
+            AND NOT EXISTS (SELECT 1 FROM arc_runs WHERE repo_id=? AND status='running') ORDER BY id LIMIT 1
+          ) RETURNING id,sha,ref,path,workflow
+        `).get(hash, now() + 900, id, id);
+      }
       return row && { ...row, definition: JSON.parse(row.workflow), checkout, gitUrl: config.strataPublicUrl };
     },
     renew(run: PushRun, until: number) {

@@ -4,7 +4,7 @@ import type { Hono } from "hono";
 
 import type { PushRun, pushSource } from "./workflows";
 
-type PushOptions = { source: ReturnType<typeof pushSource>; archive: ArrayBuffer; checkoutSha: string };
+export type PushOptions = { source: ReturnType<typeof pushSource>; archive: ArrayBuffer; checkoutSha: string };
 type Conclusion = "success" | "failure";
 async function newJob(expected: Conclusion, id: number, signingKey: Uint8Array, push?: PushRun) {
   const expires = Math.floor(Date.now() / 1000) + 900;
@@ -16,6 +16,52 @@ async function newJob(expected: Conclusion, id: number, signingKey: Uint8Array, 
   };
 }
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64");
+
+type Assigned = { id: number; jobId: string; planId: string; stepId: string; token: string; expected: Conclusion; push?: PushRun };
+/** What a runner is sent when it acquires a job: the steps, their context and the credentials to report back with. */
+export function jobMessage(origin: string, repo: string, current: Assigned) {
+  const mapping = (key: string, value: unknown) => ({ type: 2, map: [{ key, value }] });
+  const script = current.expected === "success" ? 'echo strata-ok | tee marker\necho "marker=$(cat marker)" >> "$GITHUB_OUTPUT"' : "exit 1";
+  const push = current.push;
+  const workflow = push?.definition;
+  const context = { repository: repo, workflow: workflow?.name ?? "probe", ...(push && {
+    sha: push.sha, ref: push.ref, event_name: "push", server_url: push.gitUrl, repository_owner: repo.split("/")[0],
+    run_id: String(push.id), run_attempt: "1",
+  }) };
+  const steps = workflow?.steps.map((step, index) => ({
+    id: crypto.randomUUID(), type: "action", contextName: "step" + index, condition: "success()",
+    displayName: step.name ?? ("run" in step ? "Run shell command" : step.uses),
+    ...("run" in step ? { reference: { type: "script" }, inputs: mapping("script", step.run) } :
+      { reference: { type: "repository", repositoryType: "GitHub", name: "actions/checkout", ref: step.uses.split("@")[1] } }),
+  }));
+  return {
+    messageType: "RunnerJobRequest", requestId: current.id, jobId: current.jobId, jobDisplayName: workflow?.name ?? "Strata probe", jobName: workflow?.job ?? "probe",
+    plan: { planId: current.planId, planType: "Build", version: 12 }, timeline: { id: current.jobId }, workspace: {},
+    resources: { endpoints: [{ name: "SystemVssConnection", url: origin + "/broker/",
+      authorization: { scheme: "OAuth", parameters: { AccessToken: current.token } }, data: {} }] },
+    variables: { "system.github.job": { value: workflow?.job ?? "probe" }, ...(push && {
+      "system.github.token": { value: push.checkout, isSecret: true },
+      "system.jobRequestType": { value: "RunnerJobRequest" }, "system.github.launch_endpoint": { value: origin },
+    }) },
+    contextData: { strategy: { t: 2, d: [] }, matrix: { t: 2, d: [] }, github: { t: 2, d: Object.entries(context).map(([k,v]) => ({ k,v })) } },
+    steps: steps ?? [{ id: current.stepId, type: "action", reference: { type: "script" }, contextName: "fixed",
+      displayName: "Fixed command", condition: "success()", inputs: mapping("script", script) }],
+    jobOutputs: push ? undefined : mapping("marker", { type: 3, expr: "steps.fixed.outputs.marker" }),
+  };
+}
+
+/** Where a runner downloads the actions a job uses: only the pinned checkout. Null for anything else. */
+export function resolveActions(refs: { action: string; version: string }[], origin: string, checkoutSha: string) {
+  const actions: Record<string, unknown> = {};
+  for (const ref of refs) {
+    if (ref.action !== "actions/checkout" || !["v4", checkoutSha].includes(ref.version)) return null;
+    actions[`actions/checkout@${ref.version}`] = {
+      name: ref.action, resolved_name: ref.action, resolved_sha: checkoutSha, version: ref.version,
+      tar_url: origin + "/checkout.tar.gz",
+    };
+  }
+  return { actions };
+}
 
 export function fixedJobs(app: Hono, origin: string, repo: string, options?: PushOptions) {
   let job: Awaited<ReturnType<typeof newJob>> | undefined;
@@ -80,16 +126,8 @@ export function fixedJobs(app: Hono, origin: string, repo: string, options?: Pus
     app.post("/actions/build/:plan/jobs/:job/runnerresolve/actions", async c => {
       if (!job?.assigned || !job.push || c.req.param("plan") !== job.planId || c.req.param("job") !== job.jobId ||
           c.req.header("authorization") !== "Bearer " + job.token) return c.body(null, 403);
-      const refs = (await c.req.json()).actions;
-      const actions: Record<string, unknown> = {};
-      for (const ref of refs) {
-        if (ref.action !== "actions/checkout" || !["v4", options.checkoutSha].includes(ref.version)) return c.body(null, 422);
-        actions[`actions/checkout@${ref.version}`] = {
-          name: ref.action, resolved_name: ref.action, resolved_sha: options.checkoutSha, version: ref.version,
-          tar_url: origin + "/checkout.tar.gz",
-        };
-      }
-      return c.json({ actions });
+      const resolved = resolveActions((await c.req.json()).actions, origin, options.checkoutSha);
+      return resolved ? c.json(resolved) : c.body(null, 422);
     });
     app.get("/checkout.tar.gz", c => c.body(options.archive));
   }
@@ -148,34 +186,7 @@ export function fixedJobs(app: Hono, origin: string, repo: string, options?: Pus
       return c.json(inactiveLease, 404);
     if (current.acquired) return c.json({ source: "actions-run-service", code: 409, message: "Job already acquired" }, 409);
     current.acquired = true;
-    const mapping = (key: string, value: unknown) => ({ type: 2, map: [{ key, value }] });
-    const script = current.expected === "success" ? 'echo strata-ok | tee marker\necho "marker=$(cat marker)" >> "$GITHUB_OUTPUT"' : "exit 1";
-    const push = current.push;
-    const workflow = push?.definition;
-    const context = { repository: repo, workflow: workflow?.name ?? "probe", ...(push && {
-      sha: push.sha, ref: push.ref, event_name: "push", server_url: push.gitUrl, repository_owner: repo.split("/")[0],
-      run_id: String(push.id), run_attempt: "1",
-    }) };
-    const steps = workflow?.steps.map((step, index) => ({
-      id: crypto.randomUUID(), type: "action", contextName: "step" + index, condition: "success()",
-      displayName: step.name ?? ("run" in step ? "Run shell command" : step.uses),
-      ...("run" in step ? { reference: { type: "script" }, inputs: mapping("script", step.run) } :
-        { reference: { type: "repository", repositoryType: "GitHub", name: "actions/checkout", ref: step.uses.split("@")[1] } }),
-    }));
-    return c.json({
-      messageType: "RunnerJobRequest", requestId: current.id, jobId: current.jobId, jobDisplayName: workflow?.name ?? "Strata probe", jobName: workflow?.job ?? "probe",
-      plan: { planId: current.planId, planType: "Build", version: 12 }, timeline: { id: current.jobId }, workspace: {},
-      resources: { endpoints: [{ name: "SystemVssConnection", url: origin + "/broker/",
-        authorization: { scheme: "OAuth", parameters: { AccessToken: current.token } }, data: {} }] },
-      variables: { "system.github.job": { value: workflow?.job ?? "probe" }, ...(push && {
-        "system.github.token": { value: push.checkout, isSecret: true },
-        "system.jobRequestType": { value: "RunnerJobRequest" }, "system.github.launch_endpoint": { value: origin },
-      }) },
-      contextData: { strategy: { t: 2, d: [] }, matrix: { t: 2, d: [] }, github: { t: 2, d: Object.entries(context).map(([k,v]) => ({ k,v })) } },
-      steps: steps ?? [{ id: current.stepId, type: "action", reference: { type: "script" }, contextName: "fixed",
-        displayName: "Fixed command", condition: "success()", inputs: mapping("script", script) }],
-      jobOutputs: push ? undefined : mapping("marker", { type: 3, expr: "steps.fixed.outputs.marker" }),
-    });
+    return c.json(jobMessage(origin, repo, current));
   });
   app.post("/broker/renewjob", async c => {
     const current = job!;

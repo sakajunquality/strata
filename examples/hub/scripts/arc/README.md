@@ -130,3 +130,59 @@ set name, literal shell steps and checkout v4. The `v4` alias selects the
 pinned v4.2.2 archive above. Unsupported push workflow syntax is recorded as
 an invalid run. This setup uses local HTTP, a JWKS snapshot and an in-memory
 ARC session.
+
+## GitHub-compatible runner API
+
+Runners that are not managed by ARC, such as one Cloud Run job execution per
+workflow job, are registered through the same REST API a controller uses with
+GitHub. `github-api.ts` serves it for one repository, in place of the probe:
+start one or the other for a repository, not both.
+
+```bash
+export HUB_DB=/absolute/path/to/hub.sqlite
+export STRATA_URL=http://127.0.0.1:8080 STRATA_PUBLIC_URL=http://127.0.0.1:8080
+# Use the same STRATA_ADMIN_TOKEN as Hub.
+export ARC_ORIGIN=http://127.0.0.1:29418
+export ARC_PUSH_REPO_ID=...            # as above
+export ARC_CHECKOUT_ARCHIVE=...        # as above
+bun github-api.ts
+```
+
+It listens on the port of `ARC_ORIGIN` on loopback. Where a platform assigns
+the port, it listens on `PORT`; set `ARC_LISTEN_HOST=0.0.0.0` there.
+
+The API is under `$ARC_ORIGIN/api/v3`, the base URL a GitHub Enterprise Server
+client is given. Callers authenticate with a Hub access token, sent as
+`Authorization: Bearer <token>`. Reading runs and jobs takes read permission on
+the repository; everything under `runners` takes admin permission.
+
+| | |
+|---|---|
+| `GET /repos/<owner>/<repo>/actions/runs` | Runs, newest first. Filters: `status` (`queued`, `in_progress`, `completed` or a conclusion), `branch`, `head_sha`, `event`; `per_page` and `page`. |
+| `GET /repos/<owner>/<repo>/actions/runs/<id>` | One run. |
+| `GET /repos/<owner>/<repo>/actions/runs/<id>/jobs` | Its job, with the `labels` it asks for and the runner that took it. |
+| `GET /repos/<owner>/<repo>/actions/jobs/<id>` | One job. |
+| `POST /repos/<owner>/<repo>/actions/runners/generate-jitconfig` | Registers an ephemeral runner from `name`, `labels`, `runner_group_id` (1) and `work_folder`. Answers with `runner` and `encoded_jit_config`. |
+| `GET /repos/<owner>/<repo>/actions/runners` | The registered runners, with `status` and `busy`. |
+| `GET`, `DELETE /repos/<owner>/<repo>/actions/runners/<id>` | One runner; removing it. A runner with a job is not removed (422). |
+
+A controller polls for queued runs, reads the labels of their jobs, registers
+a runner carrying them and starts the official runner with the result:
+
+```bash
+api=$ARC_ORIGIN/api/v3/repos/demo/project/actions
+curl -H "Authorization: Bearer $HUB_TOKEN" "$api/runs?status=queued"
+config=$(curl -H "Authorization: Bearer $HUB_TOKEN" -X POST "$api/runners/generate-jitconfig" \
+  -d '{"name":"runner-1","runner_group_id":1,"labels":["cloud-run"]}' | jq -r .encoded_jit_config)
+./run.sh --jitconfig "$config"
+```
+
+Here `runs-on` may be one label or a list, such as `[self-hosted, cloud-run]`.
+A runner takes the oldest queued job whose labels it all carries
+(`self-hosted` is added to every runner), and several runners work side by
+side. It runs that one job and is then removed. A runner that takes no job
+for an hour is removed too. The supported workflow subset is otherwise the one above.
+
+Registered runners are held in memory: run one instance, and expect a restart
+to forget them. Their jobs are then marked interrupted when the lease expires.
+The runner must reach `ARC_ORIGIN`, and Strata at `STRATA_PUBLIC_URL`.

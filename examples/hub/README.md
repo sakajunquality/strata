@@ -264,3 +264,5 @@ It is an example, not a product:
 ## ARC runners
 
 The [ARC integration example](scripts/arc/README.md) runs a private repository's push workflows on an Actions Runner Controller scale set with Kubernetes ServiceAccount authentication.
+For runners started elsewhere, such as Cloud Run jobs, the same example serves the
+[GitHub REST API for runs and just-in-time runners](scripts/arc/README.md#github-compatible-runner-api).
