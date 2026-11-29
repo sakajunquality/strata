@@ -20,12 +20,11 @@ if (!repository) throw new Error("ARC_PUSH_REPO_ID names no repository of the hu
 const app = new Hono();
 app.use("*", async (c, next) => {
   await next();
-  if (c.res.status !== 202) console.info(c.req.method, c.req.path, c.res.status);
+  if (c.res.status !== 202) console.info(c.req.method, JSON.stringify(c.req.path), c.res.status);
 });
-registeredRunners(app, origin, id, {
-  source: pushSource(id, `${repository.owner_name}/${repository.name}`),
-  archive: await checkoutArchive(required("ARC_CHECKOUT_ARCHIVE")), checkoutSha,
-});
+// Read before pushes are followed: a wrong archive stops the service with nothing queued.
+const archive = await checkoutArchive(required("ARC_CHECKOUT_ARCHIVE"));
+registeredRunners(app, origin, id, { source: pushSource(id, `${repository.owner_name}/${repository.name}`), archive, checkoutSha });
 
 // A container platform says where to listen; elsewhere it is the port of the origin, on loopback.
 export default {

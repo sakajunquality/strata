@@ -85,7 +85,11 @@ export function pushQueue(id: string) {
       if (runner) {
         const carried = new Set(runner.labels.map(label => label.toLowerCase()));
         const queued = db.query<Row, [string]>("SELECT id,sha,ref,path,workflow FROM arc_runs WHERE repo_id=? AND status='queued' ORDER BY id").all(id);
-        const match = queued.find(run => ((JSON.parse(run.workflow) as Workflow).labels ?? []).every(label => carried.has(label.toLowerCase())));
+        // A run queued for a scale set before labels were recorded says nothing of what it needs: it is left alone.
+        const match = queued.find(run => {
+          const { labels } = JSON.parse(run.workflow) as Workflow;
+          return !!labels?.length && labels.every(label => carried.has(label.toLowerCase()));
+        });
         row = match ? db.query<Row, [string, number, number, string, number]>(
           "UPDATE arc_runs SET status='running',checkout_hash=?,expires=?,runner_id=?,runner_name=? WHERE id=? AND status='queued' RETURNING id,sha,ref,path,workflow"
         ).get(hash, now() + 900, runner.id, runner.name, match.id) : null;

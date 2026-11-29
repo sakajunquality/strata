@@ -104,6 +104,9 @@ test("a controller finds a queued job, registers a runner for it, and the runner
   expect((await (await call("GET", `${actions}/runs?status=success`, owner.authorization)).json()).total_count).toBe(1);
   expect(await (await call("GET", `${actions}/jobs/${first.id}`, owner.authorization)).json()).toMatchObject({ conclusion: "success", runner_name: "jit-1" });
 
+  // Neither is a run taken that does not say which labels it needs, as those queued for a scale set once did not.
+  db.run("INSERT INTO arc_runs(repo_id,cursor,ref,sha,path,workflow,status) VALUES(?,'old','refs/heads/main','old','old.yml',?,'queued')",
+    [repo, JSON.stringify({ name: "Old", job: "old", steps: [{ run: "true" }] })]);
   // A runner without the label the remaining job asks for is given nothing, and can be removed.
   const idle = await (await register("jit-2", ["gpu"])).json();
   const idleRunner = "Bearer " + decode(decode(idle.encoded_jit_config)[".credentials"]).data.token;

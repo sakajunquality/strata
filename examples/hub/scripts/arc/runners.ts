@@ -86,7 +86,7 @@ export function registeredRunners(app: Hono, origin: string, repoId: string, opt
   const run = (row: Row) => ({
     id: row.id, name: definition(row)?.name ?? row.path, path: row.path, event: "push",
     head_branch: row.ref.replace(/^refs\/heads\//, ""), head_sha: row.sha, run_number: row.id, run_attempt: 1,
-    status: state(row)[0], conclusion: state(row)[1], created_at: time(row.created), run_started_at: time(row.created),
+    status: state(row)[0], conclusion: state(row)[1], created_at: time(row.created),
     url: `${url}/runs/${row.id}`, jobs_url: `${url}/runs/${row.id}/jobs`, repository: { name: repository.name, full_name: repo },
   });
   // Each workflow has one job, which shares the id of its run.
@@ -269,7 +269,7 @@ export function registeredRunners(app: Hono, origin: string, repoId: string, opt
   app.post("/actions/build/:plan/jobs/:job/runnerresolve/actions", async c => {
     const job = calling(c)?.job;
     if (!job || c.req.param("plan") !== job.planId || c.req.param("job") !== job.jobId) return c.body(null, 403);
-    const resolved = resolveActions((await c.req.json()).actions, origin, options.checkoutSha);
+    const resolved = resolveActions((await c.req.json().catch(() => null))?.actions, origin, options.checkoutSha);
     return resolved ? c.json(resolved) : c.body(null, 422);
   });
   app.get("/checkout.tar.gz", c => c.body(options.archive));

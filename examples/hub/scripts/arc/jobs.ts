@@ -51,10 +51,11 @@ export function jobMessage(origin: string, repo: string, current: Assigned) {
 }
 
 /** Where a runner downloads the actions a job uses: only the pinned checkout. Null for anything else. */
-export function resolveActions(refs: { action: string; version: string }[], origin: string, checkoutSha: string) {
+export function resolveActions(refs: unknown, origin: string, checkoutSha: string) {
   const actions: Record<string, unknown> = {};
-  for (const ref of refs) {
-    if (ref.action !== "actions/checkout" || !["v4", checkoutSha].includes(ref.version)) return null;
+  if (!Array.isArray(refs)) return null;
+  for (const ref of refs as ({ action?: unknown; version?: unknown } | null)[]) {
+    if (ref?.action !== "actions/checkout" || typeof ref.version !== "string" || !["v4", checkoutSha].includes(ref.version)) return null;
     actions[`actions/checkout@${ref.version}`] = {
       name: ref.action, resolved_name: ref.action, resolved_sha: checkoutSha, version: ref.version,
       tar_url: origin + "/checkout.tar.gz",
@@ -126,7 +127,7 @@ export function fixedJobs(app: Hono, origin: string, repo: string, options?: Pus
     app.post("/actions/build/:plan/jobs/:job/runnerresolve/actions", async c => {
       if (!job?.assigned || !job.push || c.req.param("plan") !== job.planId || c.req.param("job") !== job.jobId ||
           c.req.header("authorization") !== "Bearer " + job.token) return c.body(null, 403);
-      const resolved = resolveActions((await c.req.json()).actions, origin, options.checkoutSha);
+      const resolved = resolveActions((await c.req.json().catch(() => null))?.actions, origin, options.checkoutSha);
       return resolved ? c.json(resolved) : c.body(null, 422);
     });
     app.get("/checkout.tar.gz", c => c.body(options.archive));
