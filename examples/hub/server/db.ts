@@ -49,6 +49,15 @@ CREATE TABLE IF NOT EXISTS repos (
   pushed_at INTEGER,
   UNIQUE (owner_id, name)
 );
+CREATE TABLE IF NOT EXISTS arc_runs (
+  id INTEGER PRIMARY KEY,
+  repo_id TEXT NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+  cursor TEXT NOT NULL, ref TEXT NOT NULL, sha TEXT NOT NULL, path TEXT NOT NULL,
+  workflow TEXT, status TEXT NOT NULL, detail TEXT,
+  checkout_hash TEXT, expires INTEGER,
+  UNIQUE(repo_id, cursor, ref, path)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS arc_checkout_hash ON arc_runs(checkout_hash);
 CREATE TABLE IF NOT EXISTS activity (
   id INTEGER PRIMARY KEY,
   repo_id TEXT NOT NULL REFERENCES repos(id) ON DELETE CASCADE,

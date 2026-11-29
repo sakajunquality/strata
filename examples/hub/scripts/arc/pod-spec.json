@@ -1,0 +1,22 @@
+{
+  "containers": [{
+    "name": "strata-identity",
+    "image": "python:3.13-alpine",
+    "imagePullPolicy": "IfNotPresent",
+    "command": ["python", "/app/identity.py"],
+    "env": [
+      {"name": "ARC_ORIGIN", "value": "http://host.docker.internal:29418"},
+      {"name": "ARC_REPOSITORY", "value": "demo/project"}
+    ],
+    "volumeMounts": [
+      {"name": "strata-identity-code", "mountPath": "/app", "readOnly": true},
+      {"name": "strata-identity-token", "mountPath": "/identity", "readOnly": true}
+    ]
+  }],
+  "volumes": [
+    {"name": "strata-identity-code", "configMap": {"name": "strata-identity"}},
+    {"name": "strata-identity-token", "projected": {"sources": [
+      {"serviceAccountToken": {"path": "token", "audience": "strata-arc", "expirationSeconds": 600}}
+    ]}}
+  ]
+}

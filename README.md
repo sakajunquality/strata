@@ -158,8 +158,9 @@ so the application can use any credential scheme it likes:
 never changes: a rename, or a move to another organisation, is then a change
 to the application's own table, and nothing moves inside Strata. `actor` is
 recorded with pushes. Answers are reused for `--authz-cache-secs` (10 by
-default), which is how long a revoked permission keeps working. If the hook
-cannot be reached, the request is refused.
+default), which is how long a revoked permission keeps working. A Git authorization hook can return
+`"cache": false` with an allow response to recheck a short-lived credential on every request.
+If the hook cannot be reached, the request is refused.
 
 **SSH.** A client over SSH shows a key instead of a header, and the same
 hook is asked, with the key as one `authorized_keys` line:

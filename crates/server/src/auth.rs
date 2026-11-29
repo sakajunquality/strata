@@ -65,6 +65,7 @@ impl<'a> Presented<'a> {
 
 #[derive(Deserialize)]
 struct Answer {
+    cache: Option<bool>,
     allow: bool,
     repo: Option<String>,
     actor: Option<String>,
@@ -170,7 +171,7 @@ pub(crate) async fn authorize_git(app: &App, presented: Presented<'_>, path: &st
     };
     let granted = Granted { repo, actor: answer.actor };
     // Remembered only briefly: a revoked permission lingers that long.
-    if let Some(cache) = &app.decisions {
+    if let Some(cache) = app.decisions.as_ref().filter(|_| answer.cache != Some(false)) {
         cache.insert(key, Decision::Yes(granted.clone()));
     }
     Ok(granted)

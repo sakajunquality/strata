@@ -1,5 +1,6 @@
 // Runs Strata and the hub as they run for real, and drives them with git and
 // the hub's API. Needs the Strata binary: `cargo build` in the repository root.
+import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1054,3 +1055,35 @@ async function signInAs(username: string, password: string) {
   const response = await fetch(`${hub}/api/login`, { method: "POST", headers: { origin: hub, "content-type": "application/json" }, body: JSON.stringify({ username, password }) });
   return { cookie: response.headers.get("set-cookie")!.split(";")[0]! };
 }
+
+test("a checkout credential grants read access to its private job repository until completion", async () => {
+  const user = browser();
+  expect((await user("POST", "/signup", { username: "runner-test", password: "local test password" })).status).toBe(201);
+  expect((await user("POST", "/repos", { name: "private", private: true })).status).toBe(201);
+  expect((await user("POST", "/repos", { name: "other", private: true })).status).toBe(201);
+  const database = new Database(join(tmp, "hub.sqlite"));
+  try {
+    const repo = database.query<{ id: string }, []>(
+      "SELECT repos.id FROM repos JOIN owners ON owners.id=repos.owner_id WHERE owners.name='runner-test' AND repos.name='private'"
+    ).get()!;
+    const password = "strata_job_" + crypto.randomUUID();
+    const hash = new Bun.CryptoHasher("sha256").update(password).digest("hex");
+    database.run(`INSERT INTO arc_runs(repo_id,cursor,ref,sha,path,status,checkout_hash,expires)
+      VALUES(?,'test','refs/heads/main','test','workflow.yml','running',?,unixepoch()+60)`, [repo.id, hash]);
+    const authorization = "basic " + btoa("x-access-token:" + password);
+    const refs = (name: string, service: string) => fetch(
+      `http://127.0.0.1:${strataPort}/runner-test/${name}/info/refs?service=git-${service}-pack`, { headers: { authorization } }
+    );
+    expect((await refs("private", "upload")).status).toBe(200);
+    expect((await refs("other", "upload")).status).toBe(403);
+    expect((await refs("private", "receive")).status).toBe(403);
+    database.run("UPDATE arc_runs SET status='succeeded',checkout_hash=NULL WHERE repo_id=?", [repo.id]);
+    expect((await refs("private", "upload")).status).toBe(403);
+    expect((await browser()("GET", "/repos/runner-test/private/actions/runs")).status).toBe(404);
+    const runs = await user("GET", "/repos/runner-test/private/actions/runs");
+    expect(runs.data.runs[0].status).toBe("succeeded");
+    expect(runs.data.runs[0]).not.toHaveProperty("checkout_hash");
+  } finally {
+    database.close();
+  }
+});
