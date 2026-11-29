@@ -192,7 +192,7 @@ pub(crate) async fn knows_key(app: &App, ssh_key: &str) -> bool {
     let question = Question { path: "", access: "identify", authorization: None, ssh_key: Some(ssh_key) };
     match app.hooks.ask::<_, Answer>("authz", url, &question).await {
         Ok(answer) if answer.allow => {
-            if let Some(cache) = &app.decisions {
+            if let Some(cache) = app.decisions.as_ref().filter(|_| answer.cache != Some(false)) {
                 cache.insert(key, Decision::Yes(Granted { repo: String::new(), actor: answer.actor }));
             }
             true

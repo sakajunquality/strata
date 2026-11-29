@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS arc_runs (
   repo_id TEXT NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
   cursor TEXT NOT NULL, ref TEXT NOT NULL, sha TEXT NOT NULL, path TEXT NOT NULL,
   workflow TEXT, status TEXT NOT NULL, detail TEXT,
-  checkout_hash TEXT, expires INTEGER,
+  checkout_hash TEXT, expires INTEGER, lease_until INTEGER,
   UNIQUE(repo_id, cursor, ref, path)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS arc_checkout_hash ON arc_runs(checkout_hash);
@@ -249,6 +249,7 @@ CREATE TABLE IF NOT EXISTS team_repos (
 `);
 
 const hasColumn = (table: string, column: string) => db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().some((found) => found.name === column);
+if (!hasColumn("arc_runs", "lease_until")) db.exec("ALTER TABLE arc_runs ADD COLUMN lease_until INTEGER");
 // The commit of its branch that webhooks were last told of: a push is only news if it brings another.
 if (!hasColumn("pulls", "told_oid")) db.exec("ALTER TABLE pulls ADD COLUMN told_oid TEXT");
 // What every member of an organization may do with each of its repositories, before teams add to it.

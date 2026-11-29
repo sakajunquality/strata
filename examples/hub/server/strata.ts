@@ -75,6 +75,7 @@ export const strata = {
   lfs: (id: string, oid: string) => call("GET", `${repo(id)}/lfs/${oid}`),
   commit: async (id: string, rev: string) => (await call("GET", `${repo(id)}/commit${query({ rev })}`)).json() as Promise<StrataCommit>,
   tree: async (id: string, rev: string, path: string) => (await call("GET", `${repo(id)}/tree${query({ rev, path })}`)).json(),
+  treeAtCommit: async (id: string, commit: string, path: string) => (await call("GET", `${repo(id)}/tree${query({ commit_oid: commit, path })}`)).json(),
   blob: (id: string, params: { rev?: string; path?: string; oid?: string }) => call("GET", `${repo(id)}/blob${query(params)}`),
   compare: async (id: string, base: string, head: string) => (await call("GET", `${repo(id)}/compare${query({ base, head })}`)).json() as Promise<Compare>,
   /** Whether a merge would work, without doing it. */

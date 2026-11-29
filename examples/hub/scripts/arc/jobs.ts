@@ -9,7 +9,7 @@ type Conclusion = "success" | "failure";
 async function newJob(expected: Conclusion, id: number, signingKey: Uint8Array, push?: PushRun) {
   const expires = Math.floor(Date.now() / 1000) + 900;
   const token = await new SignJWT({}).setSubject(String(id)).setIssuedAt()
-    .setExpirationTime(expires).setProtectedHeader({ alg: "HS256" }).sign(signingKey);
+    .setProtectedHeader({ alg: "HS256" }).sign(signingKey);
   return {
     expires, expected, id, push, closed: false, jobId: crypto.randomUUID(), planId: crypto.randomUUID(), stepId: crypto.randomUUID(),
     token, assigned: true, acquired: false, runner: "", sessionId: crypto.randomUUID(),
@@ -57,23 +57,26 @@ export function fixedJobs(app: Hono, origin: string, repo: string, options?: Pus
       preparing = false;
     }
   }
+  function expireJob() {
+    if (job && (job.assigned || !job.closed) && Date.now() >= job.expires * 1000) {
+      if (job.push) options!.source.finish(job.push, "interrupted", "Runner lease expired");
+      job.assigned = false;
+      job.closed = true;
+      publish();
+    }
+  }
+  const dispatch = async () => {
+    try {
+      expireJob();
+      if (options && (!job || (!job.assigned && job.closed && acknowledged >= revision))) {
+        const run = options.source.claim();
+        if (run) await enqueue("success", run);
+      }
+    } catch (error) { console.error("ARC dispatch:", error); }
+    setTimeout(dispatch, 1000).unref();
+  };
+  void dispatch();
   if (options) {
-    const dispatch = async () => {
-      try {
-        if (job && (job.assigned || !job.closed) && Date.now() >= job.expires * 1000) {
-          options.source.finish(job.push!, "interrupted", "Runner lease expired");
-          job.assigned = false;
-          job.closed = true;
-          publish();
-        }
-        if (!job || (!job.assigned && job.closed && acknowledged >= revision)) {
-          const run = options.source.claim();
-          if (run) await enqueue("success", run);
-        }
-      } catch (error) { console.error("ARC dispatch:", error); }
-      setTimeout(dispatch, 1000);
-    };
-    void dispatch();
     app.post("/actions/build/:plan/jobs/:job/runnerresolve/actions", async c => {
       if (!job?.assigned || !job.push || c.req.param("plan") !== job.planId || c.req.param("job") !== job.jobId ||
           c.req.header("authorization") !== "Bearer " + job.token) return c.body(null, 403);
@@ -89,9 +92,6 @@ export function fixedJobs(app: Hono, origin: string, repo: string, options?: Pus
       return c.json({ actions });
     });
     app.get("/checkout.tar.gz", c => c.body(options.archive));
-  } else {
-    process.on("SIGUSR1", () => void enqueue("success"));
-    process.on("SIGUSR2", () => void enqueue("failure"));
   }
 
   const agents = "/_apis/distributedtask/pools/0/agents";
@@ -121,8 +121,12 @@ export function fixedJobs(app: Hono, origin: string, repo: string, options?: Pus
     }) });
   });
 
+  const inactiveLease = { source: "actions-run-service", code: 404, message: "Job lease is no longer active" };
   app.use("/broker/*", async (c, next) => {
-    if (!job || Date.now() >= job.expires * 1000 || c.req.header("authorization") !== "Bearer " + job.token) return c.body(null, 401);
+    if (!job || Date.now() >= job.expires * 1000 || c.req.header("authorization") !== "Bearer " + job.token) {
+      if (c.req.path === "/broker/renewjob") return c.json(inactiveLease, 404);
+      return c.body(null, 401);
+    }
     await next();
   });
   app.post("/broker/session", c => c.json({ sessionId: job!.sessionId }));
@@ -139,7 +143,10 @@ export function fixedJobs(app: Hono, origin: string, repo: string, options?: Pus
   });
   app.post("/broker/acquirejob", async c => {
     const current = job!;
-    if (!current.assigned || (await c.req.json()).jobMessageId !== current.jobId) return c.body(null, 404);
+    const request = await c.req.json();
+    if (current !== job || !current.assigned || Date.now() >= current.expires * 1000 || request.jobMessageId !== current.jobId)
+      return c.json(inactiveLease, 404);
+    if (current.acquired) return c.json({ source: "actions-run-service", code: 409, message: "Job already acquired" }, 409);
     current.acquired = true;
     const mapping = (key: string, value: unknown) => ({ type: 2, map: [{ key, value }] });
     const script = current.expected === "success" ? 'echo strata-ok | tee marker\necho "marker=$(cat marker)" >> "$GITHUB_OUTPUT"' : "exit 1";
@@ -170,7 +177,18 @@ export function fixedJobs(app: Hono, origin: string, repo: string, options?: Pus
       jobOutputs: push ? undefined : mapping("marker", { type: 3, expr: "steps.fixed.outputs.marker" }),
     });
   });
-  app.post("/broker/renewjob", c => c.json({ lockedUntil: new Date(Date.now() + 60_000).toISOString() }));
+  app.post("/broker/renewjob", async c => {
+    const current = job!;
+    const request = await c.req.json();
+    const until = Math.floor(Date.now() / 1000) + 900;
+    if (current !== job || !current.assigned || !current.acquired || Date.now() >= current.expires * 1000 ||
+        request.planId !== current.planId || request.jobId !== current.jobId ||
+        (current.push && !options!.source.renew(current.push, until))) {
+      return c.json(inactiveLease, 404);
+    }
+    current.expires = until;
+    return c.json({ lockedUntil: new Date(until * 1000).toISOString() });
+  });
   app.post("/broker/completejob", async c => {
     const result = await c.req.json();
     if (!["succeeded", "succeededWithIssues", "failed", "canceled", "skipped", "abandoned"].includes(result.conclusion))
@@ -188,6 +206,7 @@ export function fixedJobs(app: Hono, origin: string, repo: string, options?: Pus
     return c.json({});
   });
   return {
+    enqueueFixed: (expected: Conclusion) => enqueue(expected),
     assigned: () => Number(job?.assigned ?? false),
     revision: () => revision,
     wait: () => waitFor("change", 2000),

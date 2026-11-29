@@ -248,7 +248,7 @@ CI triggers and audit logs are built from this, with whatever retries they need.
 | `GET /api/repos/<id>/search?rev=&q=` | Lines of the revision's files that hold `q`, and files whose names do. `regex=1` takes a regular expression, `case=1` minds case, `path=` looks below a directory, `limit=` stops sooner than at 200 lines. |
 | `GET /api/repos/<id>/lfs/<oid>` | A large file (Git LFS), by the SHA-256 of its content. |
 | `GET /api/repos/<id>/commit?rev=` | One commit and the files it changed against its first parent. |
-| `GET /api/repos/<id>/tree?rev=&path=` | A directory listing. |
+| `GET /api/repos/<id>/tree?rev=&path=` | A directory listing. Pass `commit_oid` instead of `rev` for an exact commit object lookup. |
 | `GET /api/repos/<id>/blob?rev=&path=` | A file's bytes (or `?oid=` for a blob by id). |
 | `GET /api/repos/<id>/compare?base=&head=` | What `head` has that `base` does not: the merge base, the commits, and the files changed since the two parted. |
 | `POST /api/repos/<id>/merge` | Merge a revision into a branch: as a merge commit, squashed into one commit, or rebased. |

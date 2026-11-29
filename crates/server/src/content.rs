@@ -90,7 +90,10 @@ fn respond(repo: &RepoState, packs: &PackSet, view: &str, params: &HashMap<Strin
         "blame" => crate::code::blame(repo, packs, param("rev"), param("path")),
         "search" => crate::code::search(repo, packs, params),
         "tree" => {
-            let oid = resolve(repo, packs, param("rev"))?;
+            let oid = match params.get("commit_oid") {
+                Some(hex) => Oid::from_hex(hex).ok_or_else(|| HttpError::bad_request("malformed commit oid"))?,
+                None => resolve(repo, packs, param("rev"))?,
+            };
             let info = packs.commit(&oid)?.ok_or_else(HttpError::not_found)?;
             let path = param("path").trim_matches('/');
             let tree = match find(packs, &info, path)? {

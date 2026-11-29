@@ -1,5 +1,6 @@
 // Isolated ARC registration probe. Start with bun scripts/arc/probe.ts.
 import { createLocalJWKSet, jwtVerify, SignJWT } from "jose";
+import { checkoutSha } from "./workflow-file";
 import { fixedJobs } from "./jobs";
 import { Hono } from "hono";
 
@@ -94,13 +95,17 @@ app.post(sets, async c => {
 app.get(`${sets}/1`, c => scaleSet ? c.json(scaleSet) : c.body(null, 404));
 
 async function pushOptions(id: string) {
-  const { checkoutSha, pushSource } = await import("./workflows");
+  const { pushSource } = await import("./workflows");
   const archive = await Bun.file(required("ARC_CHECKOUT_ARCHIVE")).arrayBuffer();
   if (new Bun.CryptoHasher("sha256").update(archive).digest("hex") !== "d208694f0c6bafcc85c43bf998637d17c10ff2a09d807325ed8f31a1d86e299d")
     throw Error("Unexpected checkout archive digest");
   return { source: pushSource(id, repo, required("ARC_SCALE_SET")), archive, checkoutSha };
 }
 const jobs = fixedJobs(app, origin, repo, process.env.ARC_PUSH_REPO_ID === undefined ? undefined : await pushOptions(required("ARC_PUSH_REPO_ID")));
+if (process.env.ARC_PUSH_REPO_ID === undefined) {
+  process.on("SIGUSR1", () => void jobs.enqueueFixed("success"));
+  process.on("SIGUSR2", () => void jobs.enqueueFixed("failure"));
+}
 let session: { id: string; token: string; expires: number } | undefined;
 app.post(`${sets}/1/sessions`, c => {
   if (!scaleSet) return c.body(null, 404);

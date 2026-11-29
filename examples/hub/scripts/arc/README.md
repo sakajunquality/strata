@@ -121,7 +121,9 @@ The consumer starts at the oldest retained event on first use and resumes from
 its own cursor. It records the cursor and runs for each event in one SQLite
 transaction. It reads workflows from the pushed commit, queues successive runs
 and executes one job at a time. After an interruption, an abandoned running job
-is marked interrupted when its lease expires.
+is marked interrupted when its lease expires. The runner renews its execution
+lease while the job is active. The checkout credential retains its original
+15-minute expiry. The 1 MiB input limit applies to the workflow file and its expanded step data.
 
 The supported subset is branch pushes, one job per workflow, a literal scale
 set name, literal shell steps and checkout v4. The `v4` alias selects the
