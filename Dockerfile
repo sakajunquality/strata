@@ -19,6 +19,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=build /strata /usr/local/bin/strata
 USER 65532:65532
+# The nonroot base sets /home/nonroot; keep / so the default ./data is /data.
+WORKDIR /
 EXPOSE 8080
 ENTRYPOINT ["strata"]
 CMD ["--listen", "0.0.0.0:8080"]
