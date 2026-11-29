@@ -260,3 +260,7 @@ It is an example, not a product:
   read what. It lives in the hub's database, so whoever can write there can
   change it.
 - The directory listing shows the branch's latest commit, not each entry's.
+
+## ARC runners
+
+The [ARC integration example](scripts/arc/README.md) runs a private repository's push workflows on an Actions Runner Controller scale set with Kubernetes ServiceAccount authentication.

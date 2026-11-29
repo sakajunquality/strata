@@ -3,7 +3,7 @@
 import { Hono } from "hono";
 import { gitUser, sha256, sshUser } from "./auth";
 import { config } from "./config";
-import { canRead, canWrite, mirrorOf, permission, repoById, repoByPath } from "./db";
+import { db, now, canRead, canWrite, mirrorOf, permission, repoById, repoByPath } from "./db";
 import { ruleFor, rulesOf } from "./rules";
 import { verify } from "./signing";
 import type { StrataCommit } from "./strata";
@@ -18,6 +18,21 @@ hooks.use("*", async (c, next) => {
 
 hooks.post("/authz", async (c) => {
   const { path, access, authorization, ssh_key: sshKey } = await c.req.json<{ path: string; access: "read" | "write" | "identify"; authorization?: string | null; ssh_key?: string | null }>();
+  if (authorization && /^Basic /i.test(authorization)) {
+    const credential = Buffer.from(authorization.slice(6), "base64").toString();
+    if (credential.startsWith("x-access-token:strata_job_")) {
+      const password = credential.slice("x-access-token:".length);
+      const run = db.query<{ repo_id: string }, [string, number, string]>(`
+        SELECT arc_runs.repo_id FROM arc_runs
+        JOIN repos ON repos.id = arc_runs.repo_id JOIN owners ON owners.id = repos.owner_id
+        WHERE checkout_hash = ? AND status = 'running' AND expires > ?
+        AND owners.name || '/' || repos.name = ? COLLATE NOCASE
+      `).get(sha256(password), now(), path);
+      return c.json(run && access === "read"
+        ? { allow: true, repo: run.repo_id, actor: "strata-actions", cache: false }
+        : { allow: false, status: 403 });
+    }
+  }
   // Over SSH a client is known by its key, and is asked about before it is let in at all.
   const user = sshKey ? sshUser(sshKey) : await gitUser(authorization);
   if (access === "identify") return c.json(user ? { allow: true, actor: user.name } : { allow: false });

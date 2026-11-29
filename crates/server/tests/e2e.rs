@@ -752,7 +752,7 @@ mod application {
         }
         let by_key = q["ssh_key"].as_str().map(|key| seen.lock().unwrap().ssh_keys.iter().find(|(known, _)| known == key).map(|(_, user)| *user));
         if q["access"] == "identify" {
-            return Json(json!({ "allow": matches!(by_key, Some(Some(_))) }));
+            return Json(json!({ "allow": matches!(by_key, Some(Some(_))), "cache": false }));
         }
         // "Basic " + base64("git:<token>")
         let user = match (q["authorization"].as_str(), by_key) {
@@ -961,7 +961,7 @@ async fn git_is_served_over_ssh_to_those_whose_key_is_known() {
         compact_at: usize::MAX,
         admin_token: Some("root-secret".into()),
         authz_url: Some(format!("{application}/authz")),
-        authz_cache: Duration::ZERO,
+        authz_cache: Duration::from_secs(300),
         pre_receive_url: Some(format!("{application}/pre-receive")),
         hook_secret: Some("hook-secret".into()),
         ..Options::default()
@@ -981,6 +981,7 @@ async fn git_is_served_over_ssh_to_those_whose_key_is_known() {
     seen.lock().unwrap().ssh_keys = vec![(ssh_key(&root, "alice", "ed25519"), "alice"), (ssh_key(&root, "bob", "rsa"), "bob")];
     ssh_key(&root, "mallory", "ed25519");
 
+    let permissions = seen.clone();
     let pushes = tokio::task::spawn_blocking(move || {
         let ssh = |keys: &[&str]| {
             let keys: String = keys.iter().map(|key| format!(" -i {}", root.join(key).display())).collect();
@@ -1067,6 +1068,9 @@ async fn git_is_served_over_ssh_to_those_whose_key_is_known() {
         let metrics = api("GET", &format!("{base}/metrics"), Some("root-secret")).1;
         assert!(metrics.contains("strata_ssh_commands_total{result=\"ok\",service=\"receive-pack\"}"), "{metrics}");
         assert!(metrics.contains("strata_ssh_commands_total{result=\"refused\",service=\"other\"} 2"), "{metrics}");
+        permissions.lock().unwrap().ssh_keys.retain(|(_, user)| *user != "bob");
+        let denied = refused(as_user(&root, &["bob"], &["ls-remote", &url]));
+        assert!(denied.contains("Permission denied"), "{denied}");
         (first, second, third)
     })
     .await
@@ -1262,6 +1266,11 @@ async fn content_can_be_read_through_the_api() {
         assert_eq!(shown["files"].as_array().unwrap().len(), 3);
         assert!(shown["files"].as_array().unwrap().iter().all(|f| f["status"] == "added"));
 
+        // A ref may spell an existing commit ID. Callers consuming push events need the exact object.
+        git(&work, &["push", "-q", &remote, &format!("HEAD:refs/heads/{first}")]);
+        assert_eq!(json(&get(&format!("tree?rev={first}")).1)["commit"], second.as_str());
+        assert_eq!(json(&get(&format!("tree?commit_oid={first}")).1)["commit"], first.as_str());
+        assert_eq!(get("tree?commit_oid=nope").0, 400);
         assert_eq!(api("POST", &format!("{repo}/refs"), None).0, 405);
         // What an orchestrator asks before sending requests here.
         assert_eq!(api("GET", &format!("{base}/readyz"), None), (200, "ready".to_string()));

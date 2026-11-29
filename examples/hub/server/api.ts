@@ -395,6 +395,12 @@ api.get(`${REPO}/search`, async (c) => {
 
 api.get(`${REPO}/commit`, async (c) => c.json((await withVerification([await strata.commit(c.get("repo").id, c.req.query("rev") ?? "")]))[0]));
 
+api.get(`${REPO}/actions/runs`, c => {
+  const runs = db.query("SELECT id, ref, sha, path, status, detail FROM arc_runs WHERE repo_id=? ORDER BY id DESC LIMIT 100")
+    .all(c.get("repo").id);
+  return c.json({ runs });
+});
+
 api.get(`${REPO}/tree`, async (c) => c.json(await strata.tree(c.get("repo").id, c.req.query("rev") ?? "", c.req.query("path") ?? "")));
 
 /** What a Git LFS pointer file says, if the text is one. */

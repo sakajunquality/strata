@@ -158,8 +158,9 @@ so the application can use any credential scheme it likes:
 never changes: a rename, or a move to another organisation, is then a change
 to the application's own table, and nothing moves inside Strata. `actor` is
 recorded with pushes. Answers are reused for `--authz-cache-secs` (10 by
-default), which is how long a revoked permission keeps working. If the hook
-cannot be reached, the request is refused.
+default), which is how long a revoked permission keeps working. A Git authorization hook can return
+`"cache": false` with an allow response to recheck a short-lived credential on every request.
+If the hook cannot be reached, the request is refused.
 
 **SSH.** A client over SSH shows a key instead of a header, and the same
 hook is asked, with the key as one `authorized_keys` line:
@@ -247,7 +248,7 @@ CI triggers and audit logs are built from this, with whatever retries they need.
 | `GET /api/repos/<id>/search?rev=&q=` | Lines of the revision's files that hold `q`, and files whose names do. `regex=1` takes a regular expression, `case=1` minds case, `path=` looks below a directory, `limit=` stops sooner than at 200 lines. |
 | `GET /api/repos/<id>/lfs/<oid>` | A large file (Git LFS), by the SHA-256 of its content. |
 | `GET /api/repos/<id>/commit?rev=` | One commit and the files it changed against its first parent. |
-| `GET /api/repos/<id>/tree?rev=&path=` | A directory listing. |
+| `GET /api/repos/<id>/tree?rev=&path=` | A directory listing. Pass `commit_oid` instead of `rev` for an exact commit object lookup. |
 | `GET /api/repos/<id>/blob?rev=&path=` | A file's bytes (or `?oid=` for a blob by id). |
 | `GET /api/repos/<id>/compare?base=&head=` | What `head` has that `base` does not: the merge base, the commits, and the files changed since the two parted. |
 | `POST /api/repos/<id>/merge` | Merge a revision into a branch: as a merge commit, squashed into one commit, or rebased. |
