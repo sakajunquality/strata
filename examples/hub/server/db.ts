@@ -250,6 +250,10 @@ CREATE TABLE IF NOT EXISTS team_repos (
 
 const hasColumn = (table: string, column: string) => db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().some((found) => found.name === column);
 if (!hasColumn("arc_runs", "lease_until")) db.exec("ALTER TABLE arc_runs ADD COLUMN lease_until INTEGER");
+// When a run was queued and which registered runner took it: what the GitHub-compatible API reports.
+for (const column of ["created INTEGER", "runner_id INTEGER", "runner_name TEXT"]) {
+  if (!hasColumn("arc_runs", column.split(" ")[0]!)) db.exec(`ALTER TABLE arc_runs ADD COLUMN ${column}`);
+}
 // The commit of its branch that webhooks were last told of: a push is only news if it brings another.
 if (!hasColumn("pulls", "told_oid")) db.exec("ALTER TABLE pulls ADD COLUMN told_oid TEXT");
 // What every member of an organization may do with each of its repositories, before teams add to it.
