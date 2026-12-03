@@ -39,6 +39,10 @@ pub(crate) struct Queue {
     stopping: AtomicBool,
     /// The maintenance leases this node holds, to be let go of when it stops.
     held: Mutex<HashSet<String>>,
+    /// Repositories this node is compacting. A lease does not keep a node
+    /// from itself: an asked-for compaction could otherwise run beside one
+    /// of the queue's, and let go of the lease the other still counts on.
+    running: Mutex<HashSet<String>>,
     /// Held for reading while a lease is being taken; the stop waits for
     /// those under way, so that none is taken after it let go of the rest.
     taking: tokio::sync::RwLock<()>,
@@ -129,6 +133,16 @@ fn unix_now() -> i64 {
 /// Returns `None` when there was nothing to do or when the attempt was
 /// abandoned because the repository changed underneath; neither is an error.
 pub async fn compact(app: &App, name: &str, full: bool) -> anyhow::Result<Option<CompactionReport>> {
+    if !app.compactions.running.lock().unwrap().insert(name.to_string()) {
+        tracing::info!(repo = name, "not compacting: this node is compacting the repository already");
+        return Ok(None);
+    }
+    let result = compact_once(app, name, full).await;
+    app.compactions.running.lock().unwrap().remove(name);
+    result
+}
+
+async fn compact_once(app: &App, name: &str, full: bool) -> anyhow::Result<Option<CompactionReport>> {
     let lease = format!("compact/{name}");
     if !app.take_lease(&lease, COMPACTION_LEASE_SECS).await? {
         if !app.stopping() {

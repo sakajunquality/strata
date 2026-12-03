@@ -213,8 +213,13 @@ async fn fetch(app: &App, repo: &RepoState, args: &[&[u8]]) -> Result<Body, Http
         Err(name) => return Ok(error_response(&format!("filter 'sparse:oid={name}' does not name a file of patterns")).into()),
     };
 
-    // A round that can only be answered with NAK plans nothing.
-    let slot = if fetch.done || !fetch.haves.is_empty() { Some(plan_slot(app).await?) } else { None };
+    // A round that can only be answered with NAK plans nothing: one without
+    // `done` and without a have this repository knows.
+    let plans = fetch.done || {
+        let (packs, haves) = (packs.clone(), fetch.haves.clone());
+        blocking(move || haves.iter().any(|oid| packs.contains(oid))).await?
+    };
+    let slot = if plans { Some(plan_slot(app).await?) } else { None };
 
     // The response is produced on a blocking thread and streamed through a
     // bounded channel, so a slow client holds back the producer instead of
