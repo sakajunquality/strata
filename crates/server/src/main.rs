@@ -96,6 +96,12 @@ struct Args {
     /// exceed the longest push or compaction.
     #[arg(long, default_value_t = 86400)]
     orphan_grace_secs: u64,
+    /// Fetches planned at once, at most; more wait for a slot [default: the number of CPUs].
+    #[arg(long, env = "STRATA_MAX_FETCH_PLANS")]
+    max_fetch_plans: Option<usize>,
+    /// Seconds a fetch waits for a slot to be planned in before it is refused with 503.
+    #[arg(long, default_value_t = 120)]
+    fetch_queue_secs: u64,
     /// Memory for cached pack blocks, in MiB.
     #[arg(long, env = "STRATA_BLOCK_CACHE_MB", default_value_t = 1024)]
     block_cache_mb: u64,
@@ -122,8 +128,17 @@ fn open_object_store(args: &Args) -> anyhow::Result<Arc<dyn ObjectStore>> {
     Ok(Arc::new(PrefixStore::new(store, prefix)))
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let result = runtime.block_on(run());
+    // A compaction may still be running on a blocking thread. It is not
+    // waited for: its lease was let go of when the stop began, and what it
+    // wrote and never committed is swept up like any other orphan.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+async fn run() -> anyhow::Result<()> {
     // Colours only where someone is looking: not in a file or a container's log.
     tracing_subscriber::fmt().with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout())).init();
     // Two TLS backends are linked in (by different dependencies); the HTTP
@@ -147,6 +162,7 @@ async fn main() -> anyhow::Result<()> {
         anyhow::ensure!(args.authz_url.is_none(), "--authz-url needs --admin-token: the management API would be open to anyone");
         tracing::warn!("no admin token configured: authentication is OFF and every request is allowed");
     }
+    let defaults = Options::default();
     let options = Options {
         auto_create: args.auto_create,
         scratch_dir: args.scratch_dir.unwrap_or_else(std::env::temp_dir),
@@ -164,6 +180,8 @@ async fn main() -> anyhow::Result<()> {
         hook_secret: args.hook_secret,
         public_url: args.public_url.map(|url| url.trim_end_matches('/').to_string()),
         event_retention: Duration::from_secs(args.event_retention_secs),
+        max_fetch_plans: args.max_fetch_plans.unwrap_or(defaults.max_fetch_plans),
+        fetch_queue: Duration::from_secs(args.fetch_queue_secs),
     };
     let meta = match &args.meta {
         Some(location) => open_meta(location).await,
@@ -188,9 +206,13 @@ async fn main() -> anyhow::Result<()> {
             Some(tokio::spawn(serve_ssh(app.clone(), listener, key, wait(stopped.clone()))))
         }
     };
-    tokio::spawn(async move {
+    let stopper = app.clone();
+    let stopped_maintenance = tokio::spawn(async move {
         stop_signal().await;
         let _ = stopping.send(true);
+        // At once, not after the requests in flight: a platform that stops
+        // nodes gives them seconds, and another node can take over meanwhile.
+        stopper.stop_maintenance().await;
     });
 
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
@@ -198,6 +220,10 @@ async fn main() -> anyhow::Result<()> {
     axum::serve(listener, router(app)).with_graceful_shutdown(wait(stopped)).await?;
     if let Some(ssh) = ssh {
         ssh.await??;
+    }
+    // The leases are let go of before the process ends, if the metadata store answers in time.
+    if tokio::time::timeout(Duration::from_secs(5), stopped_maintenance).await.is_err() {
+        tracing::warn!("gave up letting go of maintenance leases; they expire on their own");
     }
     tracing::info!("stopped");
     Ok(())

@@ -13,6 +13,23 @@ use crate::object::{parse_tag, parse_tree, CommitInfo};
 use crate::sparse::Patterns;
 use crate::{Error, ObjectKind, ObjectSource, Oid, OidMap, OidSet, PackFile, PackSet, Result};
 
+/// Asked now and then while a long walk runs, from any of its threads. Once
+/// it answers true the walk gives up with [`Error::Io`]: whoever wanted the
+/// result has gone.
+pub type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
+
+/// A [`Stop`] that never stops.
+pub fn never() -> bool {
+    false
+}
+
+fn check(stop: Stop<'_>) -> Result<()> {
+    if stop() {
+        return Err(Error::Io("stopped: nobody is waiting for the result".into()));
+    }
+    Ok(())
+}
+
 /// Follows annotated tags from `oid`. Returns the first non-tag object, or
 /// `None` if `oid` is not a tag.
 pub fn peel(src: &dyn ObjectSource, oid: &Oid) -> Result<Option<Oid>> {
@@ -397,11 +414,12 @@ type Numbered = Vec<(usize, Vec<Found>)>;
 /// at their path. Wherever one of them turns up again with nothing known, it
 /// has nothing more to give: this is what keeps a directory that moves from
 /// being read in full each time.
-struct Walked {
+struct Walked<'a> {
     whole: Mutex<OidSet>,
     /// Not with filters that go by depth or by path: what a tree gives then
     /// depends on where it is.
     usable: bool,
+    stop: Stop<'a>,
 }
 
 /// Collects what a commit's tree holds that the known trees do not: only
@@ -413,7 +431,7 @@ struct Walked {
 /// commits can be looked at in any order, and at the same time. (An earlier
 /// version remembered every tree it had seen. That made the order matter,
 /// and lost objects when it was wrong.)
-fn introduced(src: &dyn ObjectSource, job: TreeJob, filter: &Filter, walked: &Walked, out: &mut Vec<Found>) -> Result<()> {
+fn introduced(src: &dyn ObjectSource, job: TreeJob, filter: &Filter, walked: &Walked<'_>, out: &mut Vec<Found>) -> Result<()> {
     enum Step {
         Enter(TreeJob),
         /// Everything below this tree has been collected.
@@ -422,6 +440,7 @@ fn introduced(src: &dyn ObjectSource, job: TreeJob, filter: &Filter, walked: &Wa
     let by_path = filter.by_path();
     let mut steps = vec![Step::Enter(job)];
     while let Some(step) = steps.pop() {
+        check(walked.stop)?;
         let TreeJob { tree: oid, known, depth, path } = match step {
             Step::Enter(job) => job,
             Step::Whole(oid) => {
@@ -501,8 +520,8 @@ const MAX_WALK_THREADS: usize = 8;
 
 /// Runs [`introduced`] for each job, on several threads when there are many,
 /// and returns what each found, in the order of the jobs.
-fn introduced_by(src: &(dyn ObjectSource + Sync), jobs: Vec<TreeJob>, filter: &Filter) -> Result<Vec<Vec<Found>>> {
-    let walked = Walked { whole: Mutex::new(OidSet::default()), usable: !filter.by_path() && filter.tree_depth.is_none() };
+fn introduced_by(src: &(dyn ObjectSource + Sync), jobs: Vec<TreeJob>, filter: &Filter, stop: Stop<'_>) -> Result<Vec<Vec<Found>>> {
+    let walked = Walked { whole: Mutex::new(OidSet::default()), usable: !filter.by_path() && filter.tree_depth.is_none(), stop };
     let count = jobs.len();
     let threads = match count {
         0..PARALLEL_FROM => 1,
@@ -579,6 +598,7 @@ struct CommitWalk<'a> {
     have_bits: PackBits,
     /// Commits the client has that no bitmap stands for.
     passed: Vec<Oid>,
+    stop: Stop<'a>,
 }
 
 impl CommitWalk<'_> {
@@ -643,6 +663,13 @@ impl CommitWalk<'_> {
             merge_bits(&mut self.have_bits, bits);
             return Ok(false);
         }
+        if self.client_has(&oid) {
+            // Inside a bitmap of the client's already, and so is all that
+            // lies beyond it: walking on would only find it again. Where a
+            // client sends thousands of haves, most of them branches off
+            // history its newest have covers, this is what ends their walks.
+            return Ok(false);
+        }
         self.passed.push(oid);
         // The client has nothing beyond its own shallow boundary.
         if !shallow.client_shallow.contains(&oid) {
@@ -657,6 +684,7 @@ impl CommitWalk<'_> {
     fn run(&mut self, shallow: &ShallowPlan) -> Result<Vec<Oid>> {
         let mut needed = Vec::new();
         while self.pending > 0 {
+            check(self.stop)?;
             let Some((oid, uninteresting)) = self.pop() else { break };
             if uninteresting {
                 self.visit_have(oid, shallow)?;
@@ -692,6 +720,7 @@ impl CommitWalk<'_> {
     /// already stopped at exactly what the client lacks.
     fn finish_haves(&mut self, shallow: &ShallowPlan) -> Result<()> {
         while let Some((oid, uninteresting)) = self.pop() {
+            check(self.stop)?;
             if uninteresting {
                 self.visit_have(oid, shallow)?;
             }
@@ -745,6 +774,24 @@ const MAX_HAVE_TREES: usize = 4;
 /// The result may include objects the client already has (for example a file
 /// restored to an old version); it never omits one it lacks.
 pub fn plan_fetch(packs: &PackSet, wants: &[Oid], haves: &[Oid], shallow: &ShallowPlan, filter: &Filter) -> Result<FetchPlan> {
+    plan_fetch_until(packs, wants, haves, shallow, filter, &never)
+}
+
+/// Beyond this many, the client's haves are not looked at. Each is a walk of
+/// its own, and a client can name every ref it knows of (git does, for the
+/// refs of a repository it borrows objects from): thousands. Leaving some out
+/// can only make the pack larger, and git names its newest commits first.
+pub const MAX_HAVES: usize = 1024;
+
+/// As [`plan_fetch`], giving up once `stop` says so.
+pub fn plan_fetch_until(
+    packs: &PackSet,
+    wants: &[Oid],
+    haves: &[Oid],
+    shallow: &ShallowPlan,
+    filter: &Filter,
+    stop: Stop<'_>,
+) -> Result<FetchPlan> {
     // Bitmaps describe complete history, and record kinds but neither sizes nor depths.
     let use_bitmaps = !shallow.active && filter.fits_bitmaps();
     let mut walk = CommitWalk {
@@ -757,8 +804,13 @@ pub fn plan_fetch(packs: &PackSet, wants: &[Oid], haves: &[Oid], shallow: &Shall
         want_bits: HashMap::new(),
         have_bits: HashMap::new(),
         passed: Vec::new(),
+        stop,
     };
-    let have_tips = commit_tips(packs, haves)?;
+    let mut have_tips = Vec::new();
+    for some in haves[..haves.len().min(MAX_HAVES)].chunks(64) {
+        check(stop)?;
+        have_tips.extend(commit_tips(packs, some)?);
+    }
     for oid in &have_tips {
         walk.enqueue(*oid, true)?;
     }
@@ -770,6 +822,7 @@ pub fn plan_fetch(packs: &PackSet, wants: &[Oid], haves: &[Oid], shallow: &Shall
     // Everything the request names, down through tags to what they point at.
     let mut named = Vec::new();
     for oid in wants.iter().chain(&shallow.extra_tips) {
+        check(stop)?;
         let mut current = *oid;
         loop {
             named.push(current);
@@ -823,7 +876,7 @@ pub fn plan_fetch(packs: &PackSet, wants: &[Oid], haves: &[Oid], shallow: &Shall
         };
         jobs.push(TreeJob { tree: info.tree, known, depth: 0, path: Vec::new() });
     }
-    for found in introduced_by(packs, jobs, filter)? {
+    for found in introduced_by(packs, jobs, filter, stop)? {
         objects.extend(found.into_iter().filter(|(oid, _)| sent.insert(*oid)));
     }
     objects.extend(wanted_blobs.into_iter().filter(|oid| sent.insert(*oid)).map(|oid| (oid, None)));
@@ -834,9 +887,18 @@ pub fn plan_fetch(packs: &PackSet, wants: &[Oid], haves: &[Oid], shallow: &Shall
     let mut passed = OidSet::default();
     if !walk.want_bits.is_empty() {
         walk.finish_haves(shallow)?;
+        // Only what the bitmaps of the wants select is taken out here, so
+        // only commits they select are worth comparing with their parents.
+        // The others are the client's own branches: what they brought is
+        // mostly not wanted, and what is (a change also made on the way to
+        // the wants) is merely sent again.
+        let wanted = |oid: &Oid| {
+            walk.want_bits.iter().any(|(number, bits)| packs.packs()[*number].index().position(oid).is_some_and(|at| bits.get(at)))
+        };
         let brought: Vec<TreeJob> = walk
             .passed
             .iter()
+            .filter(|oid| wanted(oid))
             .map(|oid| {
                 let info = &walk.info[oid];
                 // A parent that was not loaded lies beyond the client's
@@ -846,7 +908,7 @@ pub fn plan_fetch(packs: &PackSet, wants: &[Oid], haves: &[Oid], shallow: &Shall
             })
             .collect();
         passed.extend(walk.passed.iter().copied());
-        passed.extend(introduced_by(packs, brought, &Filter::default())?.into_iter().flatten().map(|(oid, _)| oid));
+        passed.extend(introduced_by(packs, brought, &Filter::default(), stop)?.into_iter().flatten().map(|(oid, _)| oid));
         for (number, mut bits) in std::mem::take(&mut walk.want_bits) {
             let pack = &packs.packs()[number];
             if let Some(have) = walk.have_bits.get(&number) {
@@ -872,6 +934,9 @@ pub fn plan_fetch(packs: &PackSet, wants: &[Oid], haves: &[Oid], shallow: &Shall
             let (earlier, rest) = bitmaps.split_at_mut(later);
             let selection = &mut rest[0];
             for position in 0..selection.pack.index().len() {
+                if position % 65536 == 0 {
+                    check(stop)?;
+                }
                 if selection.bits.get(position) {
                     let oid = selection.pack.index().oid_at(position);
                     if earlier.iter().any(|other| other.contains(&oid)) {
@@ -975,7 +1040,7 @@ pub fn reachability_bitmaps(src: &(dyn ObjectSource + Sync), tips: &[Oid], conte
             jobs.push(TreeJob { tree: commit.tree, known, depth: 0, path: Vec::new() });
         }
 
-        for (oid, _) in introduced_by(src, jobs, &Filter::default())?.into_iter().flatten() {
+        for (oid, _) in introduced_by(src, jobs, &Filter::default(), &never)?.into_iter().flatten() {
             match (context.position)(&oid) {
                 Some(index) => bits.set(index),
                 // Not ours to describe; if a base covers it, it covers everything below it too.

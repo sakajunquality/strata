@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::BufWriter;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -15,23 +16,83 @@ use tokio::sync::Notify;
 
 use crate::App;
 
-/// How long a node may hold a repository's compaction to itself. A compaction
-/// that outlives this can be duplicated by another node; one of the two then
-/// loses at commit and discards its work.
-const COMPACTION_LEASE_SECS: i64 = 3600;
+/// How long a repository's compaction is a node's to itself, unless renewed.
+/// A compaction renews it as it goes, however long it takes; a node that
+/// stops without letting go of it (killed, or out of memory) holds up
+/// compaction of the repository only this long.
+const COMPACTION_LEASE_SECS: i64 = 120;
+const LEASE_RENEWAL: Duration = Duration::from_secs(30);
 const SWEEP_LEASE_SECS: i64 = 600;
 /// Times a pruning compaction re-checks refs that keep moving before giving up.
 const COMMIT_ATTEMPTS: usize = 5;
 
 /// Repositories waiting to be compacted. A repository pushed to many times
 /// while it waits is still compacted once.
+///
+/// The queue is this node's alone, and goes with it: the node that sweeps
+/// queues again whatever has packs enough, see [`requeue_crowded`].
 #[derive(Default)]
 pub(crate) struct Queue {
     pending: Mutex<HashSet<String>>,
     wake: Notify,
+    /// Set once the node is stopping: no maintenance is started or renewed.
+    stopping: AtomicBool,
+    /// The maintenance leases this node holds, to be let go of when it stops.
+    held: Mutex<HashSet<String>>,
+    /// Repositories this node is compacting. A lease does not keep a node
+    /// from itself: an asked-for compaction could otherwise run beside one
+    /// of the queue's, and let go of the lease the other still counts on.
+    running: Mutex<HashSet<String>>,
+    /// Held for reading while a lease is being taken; the stop waits for
+    /// those under way, so that none is taken after it let go of the rest.
+    taking: tokio::sync::RwLock<()>,
 }
 
 impl App {
+    /// Stops starting maintenance work and lets go of the leases held for
+    /// it, so that other nodes can take over at once. Work under way goes
+    /// on until the process ends; should it get as far as committing, it
+    /// commits only if no other node has replaced the same packs first.
+    pub async fn stop_maintenance(&self) {
+        self.compactions.stopping.store(true, Ordering::SeqCst);
+        let _taken = self.compactions.taking.write().await;
+        let held: Vec<String> = self.compactions.held.lock().unwrap().drain().collect();
+        for lease in held {
+            match self.meta.release_lease(&lease, &self.node_id).await {
+                Ok(()) => tracing::info!(lease, "let go of a maintenance lease: stopping"),
+                Err(e) => tracing::warn!(lease, "letting go of a maintenance lease failed: {e}"),
+            }
+        }
+    }
+
+    fn stopping(&self) -> bool {
+        self.compactions.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Takes or renews a maintenance lease, and remembers it is held.
+    async fn take_lease(&self, lease: &str, secs: i64) -> anyhow::Result<bool> {
+        let _taking = self.compactions.taking.read().await;
+        if self.stopping() {
+            return Ok(false);
+        }
+        if !self.meta.try_lease(lease, &self.node_id, secs).await? {
+            return Ok(false);
+        }
+        self.compactions.held.lock().unwrap().insert(lease.to_string());
+        Ok(true)
+    }
+
+    async fn release(&self, lease: &str) {
+        // Forgotten only once let go of: a stop meanwhile, or after a
+        // failure, lets go of it too.
+        match self.meta.release_lease(lease, &self.node_id).await {
+            Ok(()) => {
+                self.compactions.held.lock().unwrap().remove(lease);
+            }
+            Err(e) => tracing::warn!(lease, "releasing a maintenance lease failed: {e}"),
+        }
+    }
+
     pub(crate) fn compactions_pending(&self) -> usize {
         self.compactions.pending.lock().unwrap().len()
     }
@@ -72,21 +133,60 @@ fn unix_now() -> i64 {
 /// Returns `None` when there was nothing to do or when the attempt was
 /// abandoned because the repository changed underneath; neither is an error.
 pub async fn compact(app: &App, name: &str, full: bool) -> anyhow::Result<Option<CompactionReport>> {
+    if !app.compactions.running.lock().unwrap().insert(name.to_string()) {
+        tracing::info!(repo = name, "not compacting: this node is compacting the repository already");
+        return Ok(None);
+    }
+    let result = compact_once(app, name, full).await;
+    app.compactions.running.lock().unwrap().remove(name);
+    result
+}
+
+async fn compact_once(app: &App, name: &str, full: bool) -> anyhow::Result<Option<CompactionReport>> {
     let lease = format!("compact/{name}");
-    if !app.meta.try_lease(&lease, &app.node_id, COMPACTION_LEASE_SECS).await? {
+    if !app.take_lease(&lease, COMPACTION_LEASE_SECS).await? {
+        if !app.stopping() {
+            tracing::info!(repo = name, "not compacting: another node holds the repository's compaction lease");
+        }
         return Ok(None);
     }
     let started = std::time::Instant::now();
-    let result = compact_leased(app, name, full).await;
+    // Renewed alongside the work, never in its way: both are polled all
+    // along. A renewal under way is let finish, so that it cannot land
+    // after the lease is let go of.
+    let finished = Notify::new();
+    let renewal = async {
+        let mut ticks = tokio::time::interval(LEASE_RENEWAL);
+        ticks.tick().await;
+        loop {
+            tokio::select! {
+                _ = ticks.tick() => {}
+                _ = finished.notified() => return,
+            }
+            if app.stopping() {
+                continue;
+            }
+            match app.take_lease(&lease, COMPACTION_LEASE_SECS).await {
+                Ok(true) => {}
+                // Expired before it was renewed, and taken: the two compactions race to commit.
+                Ok(false) => tracing::warn!(repo = name, "lost the compaction lease to another node"),
+                Err(e) => tracing::warn!(repo = name, "renewing the compaction lease failed: {e}"),
+            }
+        }
+    };
+    let work = async {
+        let result = compact_leased(app, name, full).await;
+        finished.notify_one();
+        result
+    };
+    let (result, ()) = tokio::join!(work, renewal);
     let (outcome, objects) = match &result {
         Ok(Some(report)) => ("merged", report.objects),
         Ok(None) => ("nothing", 0),
         Err(_) => ("error", 0),
     };
     app.metrics.compaction(outcome, objects, started.elapsed());
-    if let Err(e) = app.meta.release_lease(&lease, &app.node_id).await {
-        tracing::warn!(repo = name, "releasing compaction lease failed: {e}");
-    }
+    app.release(&lease).await;
     result
 }
 
@@ -251,6 +351,22 @@ pub async fn sweep_orphans(app: &App) -> anyhow::Result<usize> {
     Ok(deleted)
 }
 
+/// Asks for compaction of every repository with packs enough to want it.
+/// Pushes ask when they add a pack, but the queue is in the memory of the
+/// node that took the push: what a node that stopped had queued would wait
+/// for the next push otherwise. Returns how many were asked for.
+pub async fn requeue_crowded(app: &App) -> anyhow::Result<usize> {
+    let mut queued = 0;
+    for name in app.meta.list_repos().await? {
+        let Some(repo) = app.meta.get_repo(&name, &RefScope::none()).await? else { continue };
+        if repo.packs.len() >= app.options.compact_at {
+            app.request_compaction(&name);
+            queued += 1;
+        }
+    }
+    Ok(queued)
+}
+
 /// Starts the maintenance loops: compaction of repositories that pushes have
 /// flagged, and periodic deletion of packs nothing refers to.
 ///
@@ -263,6 +379,9 @@ pub fn spawn_background(app: Arc<App>, sweep_every: Duration) {
             compactor.compactions.wake.notified().await;
             let repos: Vec<String> = compactor.compactions.pending.lock().unwrap().drain().collect();
             for repo in repos {
+                if compactor.stopping() {
+                    return;
+                }
                 if let Err(e) = compact(&compactor, &repo, false).await {
                     tracing::error!(repo, "compaction failed: {e:#}");
                 }
@@ -273,7 +392,10 @@ pub fn spawn_background(app: Arc<App>, sweep_every: Duration) {
         let mut ticks = tokio::time::interval(sweep_every);
         loop {
             ticks.tick().await;
-            match app.meta.try_lease("sweep", &app.node_id, SWEEP_LEASE_SECS).await {
+            if app.stopping() {
+                return;
+            }
+            match app.take_lease("sweep", SWEEP_LEASE_SECS).await {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(e) => {
@@ -295,6 +417,34 @@ pub fn spawn_background(app: Arc<App>, sweep_every: Duration) {
                 Ok(deleted) => tracing::info!(deleted, "deleted orphaned packs"),
                 Err(e) => tracing::error!("sweeping orphaned packs failed: {e:#}"),
             }
+            if let Err(e) = requeue_crowded(&app).await {
+                tracing::error!("looking for repositories to compact failed: {e:#}");
+            }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use strata_store::{CacheConfig, MemoryMetaStore, MetaStore, PackStore};
+
+    use crate::{App, Options};
+
+    #[tokio::test]
+    async fn a_stopping_node_lets_go_of_its_leases_and_takes_no_more() {
+        let meta = Arc::new(MemoryMetaStore::default());
+        let packs = PackStore::new(Arc::new(object_store::memory::InMemory::new()), CacheConfig::default());
+        let app = App::new(meta.clone(), packs, Options::default());
+
+        assert!(app.take_lease("compact/demo", 600).await.unwrap());
+        assert!(!meta.try_lease("compact/demo", "another node", 600).await.unwrap());
+        app.stop_maintenance().await;
+        assert!(meta.try_lease("compact/demo", "another node", 600).await.unwrap());
+        meta.release_lease("compact/demo", "another node").await.unwrap();
+        // Nothing new is taken on, not even a lease nobody holds.
+        assert!(!app.take_lease("compact/other", 600).await.unwrap());
+        assert!(super::compact(&app, "demo", true).await.unwrap().is_none());
+    }
 }

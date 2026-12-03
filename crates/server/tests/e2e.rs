@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use object_store::memory::InMemory;
-use strata_server::{compact, router, spawn_background, sweep, sweep_orphans, App, Options};
+use strata_server::{compact, requeue_crowded, router, spawn_background, sweep, sweep_orphans, App, Options};
 use strata_store::{CacheConfig, MemoryMetaStore, PackStore};
 
 fn git_in(dir: &Path, args: &[&str]) -> std::process::Output {
@@ -606,6 +606,60 @@ async fn pushes_trigger_compaction_in_the_background() {
 
     let (dir, remote) = (tmp.path().to_path_buf(), url.clone());
     tokio::task::spawn_blocking(move || clone_and_check(&dir, &remote, "clone", &head, "5")).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crowded_repositories_are_queued_again_whoever_took_their_pushes() {
+    // No background work: what the pushes asked for is lost, as it would be with the node that took them.
+    let options = Options { auto_create: true, compact_at: 3, ..Options::default() };
+    let (base, app) = start_with(options).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, crowded, quiet) = (tmp.path().to_path_buf(), format!("{base}/acme/crowded.git"), format!("{base}/acme/quiet.git"));
+    tokio::task::spawn_blocking(move || {
+        let work = dir.join("work");
+        std::fs::create_dir(&work).unwrap();
+        git(&work, &["init", "-q", "-b", "main"]);
+        for n in 1..=4 {
+            std::fs::write(work.join("file.txt"), format!("version {n}\n")).unwrap();
+            commit_on(&work, n, &format!("commit {n}"));
+            git(&work, &["push", "-q", &crowded, "main"]);
+        }
+        git(&work, &["push", "-q", &quiet, "main"]);
+    })
+    .await
+    .unwrap();
+    assert_eq!(pack_count(&app, "acme/crowded").await, 4);
+    assert_eq!(requeue_crowded(&app).await.unwrap(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fetches_beyond_the_planning_slots_wait_their_turn() {
+    let options = Options { auto_create: true, compact_at: usize::MAX, max_fetch_plans: 1, ..Options::default() };
+    let url = format!("{}/acme/busy.git", start_with(options).await.0);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let work = dir.join("work");
+        std::fs::create_dir(&work).unwrap();
+        git(&work, &["init", "-q", "-b", "main"]);
+        for n in 1..=3 {
+            std::fs::write(work.join(format!("file{n}.txt")), format!("version {n}\n")).unwrap();
+            commit_on(&work, n, &format!("commit {n}"));
+        }
+        git(&work, &["push", "-q", &url, "main"]);
+        let head = git(&work, &["rev-parse", "HEAD"]);
+        let clones: Vec<_> = (0..6)
+            .map(|i| {
+                let (dir, url, head) = (dir.clone(), url.clone(), head.clone());
+                std::thread::spawn(move || clone_and_check(&dir, &url, &format!("clone{i}"), &head, "3"))
+            })
+            .collect();
+        for clone in clones {
+            clone.join().unwrap();
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
