@@ -79,11 +79,14 @@ impl App {
     }
 
     async fn release(&self, lease: &str) {
-        // Forgotten only once let go of: a stop meanwhile lets go of it too.
-        if let Err(e) = self.meta.release_lease(lease, &self.node_id).await {
-            tracing::warn!(lease, "releasing a maintenance lease failed: {e}");
+        // Forgotten only once let go of: a stop meanwhile, or after a
+        // failure, lets go of it too.
+        match self.meta.release_lease(lease, &self.node_id).await {
+            Ok(()) => {
+                self.compactions.held.lock().unwrap().remove(lease);
+            }
+            Err(e) => tracing::warn!(lease, "releasing a maintenance lease failed: {e}"),
         }
-        self.compactions.held.lock().unwrap().remove(lease);
     }
 
     pub(crate) fn compactions_pending(&self) -> usize {
