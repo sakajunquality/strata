@@ -66,11 +66,17 @@ impl App {
         if self.stopping() {
             return Ok(false);
         }
-        let taken = self.meta.try_lease(lease, &self.node_id, secs).await?;
-        if taken {
-            self.compactions.held.lock().unwrap().insert(lease.to_string());
+        if !self.meta.try_lease(lease, &self.node_id, secs).await? {
+            return Ok(false);
         }
-        Ok(taken)
+        self.compactions.held.lock().unwrap().insert(lease.to_string());
+        // The stop may have begun while the lease was being taken, and let
+        // go of what was held before this one was added.
+        if self.stopping() {
+            self.release(lease).await;
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     async fn release(&self, lease: &str) {

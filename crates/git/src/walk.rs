@@ -818,6 +818,7 @@ pub fn plan_fetch_until(
     // Everything the request names, down through tags to what they point at.
     let mut named = Vec::new();
     for oid in wants.iter().chain(&shallow.extra_tips) {
+        check(stop)?;
         let mut current = *oid;
         loop {
             named.push(current);

@@ -207,7 +207,7 @@ async fn run() -> anyhow::Result<()> {
         }
     };
     let stopper = app.clone();
-    tokio::spawn(async move {
+    let stopped_maintenance = tokio::spawn(async move {
         stop_signal().await;
         let _ = stopping.send(true);
         // At once, not after the requests in flight: a platform that stops
@@ -220,6 +220,10 @@ async fn run() -> anyhow::Result<()> {
     axum::serve(listener, router(app)).with_graceful_shutdown(wait(stopped)).await?;
     if let Some(ssh) = ssh {
         ssh.await??;
+    }
+    // The leases are let go of before the process ends, if the metadata store answers in time.
+    if tokio::time::timeout(Duration::from_secs(5), stopped_maintenance).await.is_err() {
+        tracing::warn!("gave up letting go of maintenance leases; they expire on their own");
     }
     tracing::info!("stopped");
     Ok(())
