@@ -2,15 +2,18 @@
 
 use std::collections::HashSet;
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
+use axum::http::StatusCode;
 use bytes::Bytes;
 use strata_git::pack::PackWriter;
 use strata_git::pktline::{self, Pkt, Reader, SidebandWriter};
-use strata_git::walk::{self, Filter, ShallowPlan, ShallowRequest};
+use strata_git::walk::{self, Filter, ShallowPlan, ShallowRequest, Stop};
 use strata_git::{Error, ObjectSource, Oid, PackSet};
 use strata_store::{RefScope, RepoState};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{blocking, App, HttpError};
@@ -210,15 +213,19 @@ async fn fetch(app: &App, repo: &RepoState, args: &[&[u8]]) -> Result<Body, Http
         Err(name) => return Ok(error_response(&format!("filter 'sparse:oid={name}' does not name a file of patterns")).into()),
     };
 
+    // A round that can only be answered with NAK plans nothing.
+    let slot = if fetch.done || !fetch.haves.is_empty() { Some(plan_slot(app).await?) } else { None };
+
     // The response is produced on a blocking thread and streamed through a
     // bounded channel, so a slow client holds back the producer instead of
     // letting the pack pile up in memory.
     let (tx, rx) = mpsc::channel(4);
     let metrics = app.metrics.clone();
+    let mut planning = Planning { slot, tx: tx.clone() };
     tokio::task::spawn_blocking(move || {
         let mut out = ChannelWriter { tx, buf: Vec::with_capacity(CHANNEL_CHUNK), sent: 0 };
         let started = std::time::Instant::now();
-        let result = fetch_response(&packs, &fetch, &mut out).and_then(|()| out.flush().map_err(io_error));
+        let result = fetch_response(&packs, &fetch, &mut planning, &mut out).and_then(|()| out.flush().map_err(io_error));
         let outcome = match &result {
             Ok(()) => "sent",
             Err(Error::Io(_)) => "aborted",
@@ -236,6 +243,66 @@ async fn fetch(app: &App, repo: &RepoState, args: &[&[u8]]) -> Result<Body, Http
 }
 
 const CHANNEL_CHUNK: usize = 64 << 10;
+
+/// Waits for a slot to plan a fetch in, see [`crate::Options::max_fetch_plans`].
+async fn plan_slot(app: &App) -> Result<OwnedSemaphorePermit, HttpError> {
+    let started = Instant::now();
+    match tokio::time::timeout(app.options.fetch_queue, app.fetch_plans.clone().acquire_owned()).await {
+        Ok(Ok(slot)) => Ok(slot),
+        // Never closed; a timeout is the one way here.
+        _ => {
+            app.metrics.fetch("busy", 0, started.elapsed());
+            tracing::warn!(waited = ?started.elapsed(), "fetch refused: no slot to plan it in freed up");
+            Err(HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "the server is busy with other fetches; try again"))
+        }
+    }
+}
+
+/// How often an empty packet goes out while a fetch is planned, as git's
+/// own `uploadpack.keepAlive` does: proxies and clients that give up on a
+/// quiet connection see it is alive.
+const KEEPALIVE: Duration = Duration::from_secs(5);
+/// A packet of band 1 with nothing in it.
+const KEEPALIVE_PACKET: &[u8] = b"0005\x01";
+
+/// What planning a fetch holds and watches: a slot among the fetches planned
+/// at once, and whether anyone still waits for the answer.
+struct Planning {
+    /// Given back once the plan is made. Writing the pack goes at the pace
+    /// the client reads, which is no reason to keep another fetch waiting.
+    slot: Option<OwnedSemaphorePermit>,
+    /// Closed once the client has gone.
+    tx: mpsc::Sender<std::io::Result<Bytes>>,
+}
+
+impl Planning {
+    /// Runs `plan`, which stops when the client goes away. With `keepalive`,
+    /// the response is inside band 1 of a pack, where an empty packet may
+    /// go out between the others (nothing else is written while planning).
+    fn run<T>(&mut self, keepalive: bool, plan: impl FnOnce(Stop<'_>) -> T) -> T {
+        let started = Instant::now();
+        let last = AtomicU64::new(0);
+        let tx = &self.tx;
+        let stop = || {
+            if tx.is_closed() {
+                return true;
+            }
+            let now = started.elapsed().as_millis() as u64;
+            let previous = last.load(Ordering::Relaxed);
+            // One thread of several sends it; a full channel means data is flowing anyway.
+            if keepalive
+                && now >= previous + KEEPALIVE.as_millis() as u64
+                && last.compare_exchange(previous, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+            {
+                let _ = tx.try_send(Ok(Bytes::from_static(KEEPALIVE_PACKET)));
+            }
+            false
+        };
+        let result = plan(&stop);
+        self.slot = None;
+        result
+    }
+}
 
 /// Forwards written bytes to the HTTP response body in chunks.
 struct ChannelWriter {
@@ -328,7 +395,7 @@ fn error_response(message: &str) -> Vec<u8> {
     out
 }
 
-fn fetch_response(packs: &PackSet, fetch: &Fetch, out: &mut impl Write) -> Result<(), Error> {
+fn fetch_response(packs: &PackSet, fetch: &Fetch, planning: &mut Planning, out: &mut impl Write) -> Result<(), Error> {
     // TODO: once pools are shared between forks, wants must be checked for
     // reachability from this repository's refs, not mere existence.
     if let Some(missing) = fetch.wants.iter().find(|oid| !packs.contains(oid)) {
@@ -376,10 +443,9 @@ fn fetch_response(packs: &PackSet, fetch: &Fetch, out: &mut impl Write) -> Resul
     }
     pktline::write(&mut head, "packfile\n");
     // Get the negotiation result to the client before the expensive part starts.
-    // TODO: send sideband keepalives while a long object walk is running.
     out.write_all(&head).and_then(|()| out.flush()).map_err(io_error)?;
 
-    if let Err(e) = send_pack(packs, fetch, &common, &plan, out) {
+    if let Err(e) = send_pack(packs, fetch, &common, &plan, planning, out) {
         // The stream is already inside the packfile section: report on the error band.
         let mut tail = Vec::new();
         pktline::write_sideband(&mut tail, 3, b"internal error while building the pack\n");
@@ -389,15 +455,24 @@ fn fetch_response(packs: &PackSet, fetch: &Fetch, out: &mut impl Write) -> Resul
     out.write_all(b"0000").map_err(io_error)
 }
 
-fn send_pack(packs: &PackSet, fetch: &Fetch, common: &[Oid], shallow: &ShallowPlan, out: &mut impl Write) -> Result<(), Error> {
+fn send_pack(packs: &PackSet, fetch: &Fetch, common: &[Oid], shallow: &ShallowPlan, planning: &mut Planning, out: &mut impl Write) -> Result<(), Error> {
     let mut band = SidebandWriter::new(out, 1);
-    write_pack(packs, fetch, common, shallow, &mut band)?;
+    write_pack(packs, fetch, common, shallow, planning, true, &mut band)?;
     band.finish().map_err(io_error)?;
     Ok(())
 }
 
-fn write_pack(packs: &PackSet, fetch: &Fetch, common: &[Oid], shallow: &ShallowPlan, out: &mut impl Write) -> Result<(), Error> {
-    let plan = walk::plan_fetch(packs, &fetch.wants, common, shallow, &fetch.filter)?;
+/// Plans and writes the pack. `keepalive`: whether it goes out on band 1, see [`Planning::run`].
+fn write_pack(
+    packs: &PackSet,
+    fetch: &Fetch,
+    common: &[Oid],
+    shallow: &ShallowPlan,
+    planning: &mut Planning,
+    keepalive: bool,
+    out: &mut impl Write,
+) -> Result<(), Error> {
+    let plan = planning.run(keepalive, |stop| walk::plan_fetch_until(packs, &fetch.wants, common, shallow, &fetch.filter, stop))?;
     let count = u32::try_from(plan.count()).map_err(|_| Error::Request("too many objects for one pack".into()))?;
     let walked: HashSet<Oid> = plan.objects.iter().map(|(oid, _)| *oid).collect();
     let in_pack = |oid: &Oid| walked.contains(oid) || plan.in_bitmaps(oid);
@@ -537,12 +612,15 @@ pub(crate) async fn handle_v0(app: &App, repo: RepoState, body: Bytes) -> Result
     let packs = app.packs.open(&repo.pool_id, &repo.packs).await?;
     let repo_name = repo.name.clone();
     let (fetch, packs) = load_sparse(app, &repo, packs, fetch).await?.map_err(|_| HttpError::bad_request("the sparse filter does not name a file of patterns"))?;
+    // Only the round that ends with `done` sends a pack.
+    let slot = if fetch.done { Some(plan_slot(app).await?) } else { None };
     let (tx, rx) = mpsc::channel(4);
     let metrics = app.metrics.clone();
+    let mut planning = Planning { slot, tx: tx.clone() };
     tokio::task::spawn_blocking(move || {
         let mut out = ChannelWriter { tx, buf: Vec::with_capacity(CHANNEL_CHUNK), sent: 0 };
         let started = std::time::Instant::now();
-        let result = respond_v0(&packs, &fetch, ack, sideband, negotiating, &mut out).and_then(|()| out.flush().map_err(io_error));
+        let result = respond_v0(&packs, &fetch, ack, sideband, negotiating, &mut planning, &mut out).and_then(|()| out.flush().map_err(io_error));
         let outcome = match &result {
             Ok(()) => "sent",
             Err(Error::Io(_)) => "aborted",
@@ -564,6 +642,7 @@ fn respond_v0(
     ack: AckMode,
     sideband: bool,
     negotiating: bool,
+    planning: &mut Planning,
     out: &mut impl Write,
 ) -> Result<(), Error> {
     if let Some(missing) = fetch.wants.iter().find(|oid| !packs.contains(oid)) {
@@ -616,13 +695,45 @@ fn respond_v0(
     out.write_all(&head).and_then(|()| out.flush()).map_err(io_error)?;
 
     if !sideband {
-        return write_pack(packs, fetch, &common, &plan, out);
+        return write_pack(packs, fetch, &common, &plan, planning, false, out);
     }
-    if let Err(e) = send_pack(packs, fetch, &common, &plan, out) {
+    if let Err(e) = send_pack(packs, fetch, &common, &plan, planning, out) {
         let mut tail = Vec::new();
         pktline::write_sideband(&mut tail, 3, b"internal error while building the pack\n");
         let _ = out.write_all(&tail);
         return Err(e);
     }
     out.write_all(b"0000").map_err(io_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::http::StatusCode;
+    use strata_store::{CacheConfig, MemoryMetaStore, PackStore};
+
+    use super::plan_slot;
+    use crate::{App, Options};
+
+    #[tokio::test]
+    async fn a_fetch_waits_for_a_slot_and_is_refused_when_none_frees_up() {
+        let packs = PackStore::new(Arc::new(object_store::memory::InMemory::new()), CacheConfig::default());
+        let options = Options { max_fetch_plans: 1, fetch_queue: Duration::from_millis(100), ..Options::default() };
+        let app = Arc::new(App::new(Arc::new(MemoryMetaStore::default()), packs, options));
+
+        let first = plan_slot(&app).await.ok().expect("a slot is free");
+        let refused = plan_slot(&app).await.expect_err("the only slot is taken");
+        assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+
+        // A slot given back in time is taken by the fetch waiting for it.
+        let waiting = tokio::spawn({
+            let app = app.clone();
+            async move { plan_slot(&app).await.is_ok() }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(first);
+        assert!(waiting.await.unwrap());
+    }
 }

@@ -27,9 +27,15 @@ pub struct BitmapRequest {
 
 /// Bitmaps are placed on at most this many of the newest tips.
 const MAX_TIP_BITMAPS: usize = 64;
-/// Distance of the first mainline bitmap from the tip; each next one is four times further.
-const MAINLINE_FIRST_STEP: usize = 256;
-const MAX_MAINLINE_BITMAPS: usize = 12;
+/// Mainline bitmaps are this many commits apart near the tip, where the
+/// clients that fetch are. A client whose history leaves the mainline
+/// between two of them is walked down to the older one, and every commit on
+/// the way is compared with its parents: the step bounds that work.
+const MAINLINE_STEP: usize = 256;
+/// How far from the tip they stay that close. Beyond, each next one is four
+/// times as far as the last.
+const MAINLINE_DENSE: usize = 4096;
+const MAX_MAINLINE_BITMAPS: usize = 24;
 
 pub struct Compacted {
     pub index: PackIndex,
@@ -207,7 +213,7 @@ fn build_bitmaps(
         while let Some(oid) = current.filter(|oid| index.position(oid).is_some()) {
             if distance == next {
                 tips.push(oid);
-                next = if next == 0 { MAINLINE_FIRST_STEP } else { next * 4 };
+                next = if next < MAINLINE_DENSE { next + MAINLINE_STEP } else { next * 4 };
                 if tips.len() >= MAX_TIP_BITMAPS + MAX_MAINLINE_BITMAPS {
                     break;
                 }
@@ -453,6 +459,66 @@ mod tests {
         // Asked for by name, an object is sent even to a client that has it.
         let plan = plan_fetch(&merged, &[side.oid(), d.oid()], &[side.oid()], &ShallowPlan::default(), &Filter::default()).unwrap();
         assert_eq!(plan.count(), 1);
+    }
+
+    #[test]
+    fn branches_off_history_the_client_has_end_their_walk_there() {
+        // The client has the tip, which has a bitmap, and a branch of its own
+        // off the root. Its branch is walked down to the root, which the
+        // tip's bitmap covers: only the new commit on top of the tip is sent.
+        let history = history();
+        let e = blob(b"file e");
+        let own_tree = tree(&[("100644", "a", blob(b"file a").oid()), ("100644", "e", e.oid())]);
+        let own = commit(own_tree.oid(), &[history.commits[0]], 150);
+        let f = blob(b"file f");
+        let new_tree = tree(&[
+            ("100644", "a", blob(b"file a").oid()),
+            ("100644", "b", blob(b"file b, v2").oid()),
+            ("100644", "c", blob(b"file c").oid()),
+            ("100644", "f", f.oid()),
+        ]);
+        let new = commit(new_tree.oid(), &[history.commits[2]], 400);
+        let request = BitmapRequest { tips: vec![history.commits[2]], mainline: None };
+        let (base, _) = merged(&history.packs, &CompactOptions { bitmaps: Some(&request), ..CompactOptions::default() });
+        let pool = base.with_pack(open(&pack_of(&[own.clone(), own_tree, e, new.clone(), new_tree, f]), &PackSet::default()));
+
+        let none = ShallowPlan::default();
+        let plan = plan_fetch(&pool, &[new.oid()], &[own.oid(), history.commits[2]], &none, &Filter::default()).unwrap();
+        assert_eq!(plan.count(), 3);
+        // Asked for the tip as well, which its bitmap answers: still nothing the client has.
+        let plan = plan_fetch(&pool, &[new.oid(), history.commits[2]], &[own.oid(), history.commits[2]], &none, &Filter::default()).unwrap();
+        assert_eq!(plan.count(), 3);
+    }
+
+    #[test]
+    fn a_plan_stops_when_asked_to() {
+        let history = history();
+        let none = ShallowPlan::default();
+        let stopped = walk::plan_fetch_until(&history.packs, &[history.commits[2]], &[], &none, &Filter::default(), &|| true);
+        assert!(matches!(stopped, Err(crate::Error::Io(_))));
+    }
+
+    #[test]
+    fn the_mainline_has_bitmaps_close_together_near_its_tip() {
+        // A long line of commits, each adding a file.
+        let mut objects = Vec::new();
+        let mut commits = Vec::new();
+        for i in 0..600i64 {
+            let file = blob(format!("file {i}").as_bytes());
+            let root = tree(&[("100644", "f", file.oid())]);
+            let parents: Vec<Oid> = commits.last().copied().into_iter().collect();
+            let made = commit(root.oid(), &parents, 1000 + i);
+            commits.push(made.oid());
+            objects.extend([made, root, file]);
+        }
+        let packs = PackSet::new(vec![open(&pack_of(&objects), &PackSet::default())]);
+        let tip = *commits.last().unwrap();
+        let request = BitmapRequest { tips: vec![tip], mainline: Some(tip) };
+        let (_, result) = merged(&packs, &CompactOptions { bitmaps: Some(&request), ..CompactOptions::default() });
+        let bitmaps = result.bitmaps.unwrap();
+        let at = |distance: usize| bitmaps.get(&commits[commits.len() - 1 - distance]).unwrap().is_some();
+        assert!(at(0) && at(256) && at(512));
+        assert!(!at(128) && !at(300));
     }
 
     #[test]

@@ -31,6 +31,15 @@ comparing trees path by path, so the cost of an incremental fetch follows the
 size of the change rather than of the repository. Where the client has the
 previous version of a changed file, only a delta against it is sent.
 
+Working out what a fetch must send is where it spends its CPU, on up to eight
+threads. At most `--max-fetch-plans` fetches (the number of CPUs by default)
+are planned at once; the others wait for a slot, for up to
+`--fetch-queue-secs` (two minutes), and are refused with 503 after that.
+Writing the pack out goes at the pace the client reads and is not limited.
+A plan whose client has hung up stops there, and while one runs the client
+gets an empty packet every five seconds, as from git's own
+`uploadpack.keepAlive`, so that nothing in between takes it for dead.
+
 A request reads only the refs it is about: the ones a fetch asks to have
 listed, the ones a push updates, the one a revision names. A repository with
 hundreds of thousands of refs answers as fast as one with ten, except where
@@ -60,6 +69,14 @@ pile them up without end, each making the next one slower, so a push that
 finds 64 packs or more (`--wait-at`) asks for a compaction and waits for it,
 up to ten seconds, before it goes on. Under a steady stream of pushes that
 keeps the pack count, and with it the time a push takes, level.
+
+A compaction holds a lease on its repository, so that two nodes do not do the
+same work, and renews it every 30 seconds for as long as it runs. A node told
+to stop lets go of its leases at once and starts nothing new; one that dies
+without a word holds up compaction of its repositories for two minutes at
+most. The repositories waiting are kept in the memory of the node that took
+their pushes, so the node that sweeps (every minute) queues again every
+repository with `--compact-at` packs or more.
 
 Pruning is safe against concurrent pushes: a push commits only if no objects
 were removed since it checked its history, and re-checks otherwise; a pruning
@@ -128,7 +145,8 @@ Node clocks time leases and grace periods; keep them within seconds of each othe
 Where arguments are awkward (a container platform that only sets variables),
 the same choices can be made in the environment: `STRATA_LISTEN`,
 `STRATA_DATA_DIR`, `STRATA_META`, `STRATA_OBJECT_STORE`, `STRATA_SCRATCH_DIR`
-and `STRATA_BLOCK_CACHE_MB`, `STRATA_OBJECT_CACHE_MB`, `STRATA_INDEX_CACHE_MB`.
+`STRATA_BLOCK_CACHE_MB`, `STRATA_OBJECT_CACHE_MB`, `STRATA_INDEX_CACHE_MB` and
+`STRATA_MAX_FETCH_PLANS`.
 [examples/cloud-run](examples/cloud-run) runs the server and the hub that way
 on Cloud Run, with Spanner and Cloud Storage.
 
@@ -324,7 +342,7 @@ scrape_configs:
 | | |
 |---|---|
 | `strata_http_requests_total{handler,status}`, `strata_http_request_duration_seconds{handler}`, `strata_http_requests_in_flight` | Requests by what they asked for: `info-refs`, `upload-pack`, `receive-pack`, `content`, `merge`, `import`, `events`, `repos`, `compact`. Timed until the answer starts. |
-| `strata_fetches_total{result}`, `strata_fetch_bytes_total`, `strata_fetch_duration_seconds` | Fetch responses to their end, at the pace the client reads: `sent`, `aborted` (the client left) or `error`. |
+| `strata_fetches_total{result}`, `strata_fetch_bytes_total`, `strata_fetch_duration_seconds` | Fetch responses to their end, at the pace the client reads: `sent`, `aborted` (the client left), `error`, or `busy` (refused: no slot to plan it in freed up in time). |
 | `strata_ssh_commands_total{service,result}`, `strata_ssh_command_duration_seconds{service}` | Commands over SSH (`upload-pack`, `receive-pack`, `other`): `ok`, `refused` or `aborted` (the client left). Their fetches and pushes are counted in the rows around this one too. |
 | `strata_lfs_objects_total{op}`, `strata_lfs_bytes_total{op}` | Large files sent out (`download`) and taken in (`upload`). |
 | `strata_pushes_total{result}`, `strata_push_bytes_total`, `strata_push_wait_seconds` | Pushes `accepted` or `rejected`, the pack data they brought, and how long they were held back for compaction (`--wait-at`). |

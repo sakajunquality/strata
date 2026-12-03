@@ -28,7 +28,7 @@ mod ssh;
 mod upload_pack;
 
 use auth::Access;
-pub use compaction::{compact, spawn_background, sweep, sweep_orphans, CompactionReport};
+pub use compaction::{compact, requeue_crowded, spawn_background, sweep, sweep_orphans, CompactionReport};
 pub use metrics::Metrics;
 pub use ssh::{host_key, serve_ssh};
 
@@ -83,6 +83,13 @@ pub struct Options {
     pub public_url: Option<String>,
     /// How long events stay in the feed.
     pub event_retention: Duration,
+    /// How many fetches are planned at once, at most. Planning (working out
+    /// which objects a client lacks) is where a fetch spends its CPU, on as
+    /// many as eight threads; fetches beyond this wait for a slot rather than
+    /// all slowing down together. Writing the pack out is not limited.
+    pub max_fetch_plans: usize,
+    /// How long a fetch waits for a slot before it is refused with 503.
+    pub fetch_queue: Duration,
 }
 
 impl Options {
@@ -111,6 +118,8 @@ impl Default for Options {
             hook_secret: None,
             public_url: None,
             event_retention: Duration::from_secs(7 * 24 * 3600),
+            max_fetch_plans: std::thread::available_parallelism().map_or(4, usize::from),
+            fetch_queue: Duration::from_secs(120),
         }
     }
 }
@@ -126,6 +135,8 @@ pub struct App {
     /// Recent answers of the authorization hook.
     decisions: Option<moka::sync::Cache<String, auth::Decision>>,
     pub(crate) metrics: Arc<Metrics>,
+    /// Slots for planning fetches, see [`Options::max_fetch_plans`].
+    fetch_plans: Arc<tokio::sync::Semaphore>,
 }
 
 impl App {
@@ -142,6 +153,7 @@ impl App {
         let decisions = (!options.authz_cache.is_zero())
             .then(|| moka::sync::Cache::builder().max_capacity(100_000).time_to_live(options.authz_cache).build());
         App {
+            fetch_plans: Arc::new(tokio::sync::Semaphore::new(options.max_fetch_plans.max(1))),
             meta: metrics.metered_meta(meta),
             packs,
             hooks: hooks::Hooks::new(options.hook_secret.clone(), metrics.clone()),
