@@ -79,10 +79,11 @@ impl App {
     }
 
     async fn release(&self, lease: &str) {
-        self.compactions.held.lock().unwrap().remove(lease);
+        // Forgotten only once let go of: a stop meanwhile lets go of it too.
         if let Err(e) = self.meta.release_lease(lease, &self.node_id).await {
             tracing::warn!(lease, "releasing a maintenance lease failed: {e}");
         }
+        self.compactions.held.lock().unwrap().remove(lease);
     }
 
     pub(crate) fn compactions_pending(&self) -> usize {
@@ -133,12 +134,18 @@ pub async fn compact(app: &App, name: &str, full: bool) -> anyhow::Result<Option
         return Ok(None);
     }
     let started = std::time::Instant::now();
-    // Renewed alongside the work, never in its way: both are polled all along.
+    // Renewed alongside the work, never in its way: both are polled all
+    // along. A renewal under way is let finish, so that it cannot land
+    // after the lease is let go of.
+    let finished = Notify::new();
     let renewal = async {
         let mut ticks = tokio::time::interval(LEASE_RENEWAL);
         ticks.tick().await;
         loop {
-            ticks.tick().await;
+            tokio::select! {
+                _ = ticks.tick() => {}
+                _ = finished.notified() => return,
+            }
             if app.stopping() {
                 continue;
             }
@@ -150,10 +157,12 @@ pub async fn compact(app: &App, name: &str, full: bool) -> anyhow::Result<Option
             }
         }
     };
-    let result = tokio::select! {
-        result = compact_leased(app, name, full) => result,
-        never = renewal => never,
+    let work = async {
+        let result = compact_leased(app, name, full).await;
+        finished.notify_one();
+        result
     };
+    let (result, ()) = tokio::join!(work, renewal);
     let (outcome, objects) = match &result {
         Ok(Some(report)) => ("merged", report.objects),
         Ok(None) => ("nothing", 0),

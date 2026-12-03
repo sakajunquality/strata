@@ -934,6 +934,9 @@ pub fn plan_fetch_until(
             let (earlier, rest) = bitmaps.split_at_mut(later);
             let selection = &mut rest[0];
             for position in 0..selection.pack.index().len() {
+                if position % 65536 == 0 {
+                    check(stop)?;
+                }
                 if selection.bits.get(position) {
                     let oid = selection.pack.index().oid_at(position);
                     if earlier.iter().any(|other| other.contains(&oid)) {
