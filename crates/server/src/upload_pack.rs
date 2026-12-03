@@ -612,8 +612,8 @@ pub(crate) async fn handle_v0(app: &App, repo: RepoState, body: Bytes) -> Result
     let packs = app.packs.open(&repo.pool_id, &repo.packs).await?;
     let repo_name = repo.name.clone();
     let (fetch, packs) = load_sparse(app, &repo, packs, fetch).await?.map_err(|_| HttpError::bad_request("the sparse filter does not name a file of patterns"))?;
-    // Only the round that ends with `done` sends a pack.
-    let slot = if fetch.done { Some(plan_slot(app).await?) } else { None };
+    // Only the round that ends with `done` sends a pack; a shallow one walks history first.
+    let slot = if fetch.done || fetch.shallow.deepens() { Some(plan_slot(app).await?) } else { None };
     let (tx, rx) = mpsc::channel(4);
     let metrics = app.metrics.clone();
     let mut planning = Planning { slot, tx: tx.clone() };

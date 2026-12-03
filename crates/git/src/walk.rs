@@ -806,7 +806,11 @@ pub fn plan_fetch_until(
         passed: Vec::new(),
         stop,
     };
-    let have_tips = commit_tips(packs, &haves[..haves.len().min(MAX_HAVES)])?;
+    let mut have_tips = Vec::new();
+    for some in haves[..haves.len().min(MAX_HAVES)].chunks(64) {
+        check(stop)?;
+        have_tips.extend(commit_tips(packs, some)?);
+    }
     for oid in &have_tips {
         walk.enqueue(*oid, true)?;
     }

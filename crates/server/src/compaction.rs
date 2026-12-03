@@ -39,6 +39,9 @@ pub(crate) struct Queue {
     stopping: AtomicBool,
     /// The maintenance leases this node holds, to be let go of when it stops.
     held: Mutex<HashSet<String>>,
+    /// Held for reading while a lease is being taken; the stop waits for
+    /// those under way, so that none is taken after it let go of the rest.
+    taking: tokio::sync::RwLock<()>,
 }
 
 impl App {
@@ -48,6 +51,7 @@ impl App {
     /// commits only if no other node has replaced the same packs first.
     pub async fn stop_maintenance(&self) {
         self.compactions.stopping.store(true, Ordering::SeqCst);
+        let _taken = self.compactions.taking.write().await;
         let held: Vec<String> = self.compactions.held.lock().unwrap().drain().collect();
         for lease in held {
             match self.meta.release_lease(&lease, &self.node_id).await {
@@ -63,6 +67,7 @@ impl App {
 
     /// Takes or renews a maintenance lease, and remembers it is held.
     async fn take_lease(&self, lease: &str, secs: i64) -> anyhow::Result<bool> {
+        let _taking = self.compactions.taking.read().await;
         if self.stopping() {
             return Ok(false);
         }
@@ -70,12 +75,6 @@ impl App {
             return Ok(false);
         }
         self.compactions.held.lock().unwrap().insert(lease.to_string());
-        // The stop may have begun while the lease was being taken, and let
-        // go of what was held before this one was added.
-        if self.stopping() {
-            self.release(lease).await;
-            return Ok(false);
-        }
         Ok(true)
     }
 
@@ -134,20 +133,26 @@ pub async fn compact(app: &App, name: &str, full: bool) -> anyhow::Result<Option
         return Ok(None);
     }
     let started = std::time::Instant::now();
-    let work = compact_leased(app, name, full);
-    tokio::pin!(work);
-    let mut renewal = tokio::time::interval(LEASE_RENEWAL);
-    renewal.tick().await;
-    let result = loop {
-        tokio::select! {
-            result = &mut work => break result,
-            _ = renewal.tick(), if !app.stopping() => match app.take_lease(&lease, COMPACTION_LEASE_SECS).await {
+    // Renewed alongside the work, never in its way: both are polled all along.
+    let renewal = async {
+        let mut ticks = tokio::time::interval(LEASE_RENEWAL);
+        ticks.tick().await;
+        loop {
+            ticks.tick().await;
+            if app.stopping() {
+                continue;
+            }
+            match app.take_lease(&lease, COMPACTION_LEASE_SECS).await {
                 Ok(true) => {}
                 // Expired before it was renewed, and taken: the two compactions race to commit.
                 Ok(false) => tracing::warn!(repo = name, "lost the compaction lease to another node"),
                 Err(e) => tracing::warn!(repo = name, "renewing the compaction lease failed: {e}"),
-            },
+            }
         }
+    };
+    let result = tokio::select! {
+        result = compact_leased(app, name, full) => result,
+        never = renewal => never,
     };
     let (outcome, objects) = match &result {
         Ok(Some(report)) => ("merged", report.objects),
