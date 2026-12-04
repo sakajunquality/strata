@@ -2,8 +2,7 @@
 
 use std::collections::HashSet;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -227,7 +226,7 @@ async fn fetch(app: &App, repo: &RepoState, args: &[&[u8]]) -> Result<Body, Http
     // letting the pack pile up in memory.
     let (tx, rx) = mpsc::channel(4);
     let metrics = app.metrics.clone();
-    let mut planning = Planning::new(slot, tx.clone(), app.metrics.clone(), repo_name.clone());
+    let mut planning = Planning::new(slot, tx.clone());
     tokio::task::spawn_blocking(move || {
         let mut out = ChannelWriter::new(tx);
         let started = std::time::Instant::now();
@@ -237,14 +236,23 @@ async fn fetch(app: &App, repo: &RepoState, args: &[&[u8]]) -> Result<Body, Http
     Ok(Body::from_stream(ReceiverStream::new(rx)))
 }
 
-/// How a fetch ended, for the metrics. An i/o error is the client's doing only
-/// when it came from the client going away (a write to it failed, or planning
-/// stopped because nobody waited any more): any other, such as a pack that
-/// could not be read from object storage, is ours.
-fn fetch_outcome(result: &Result<(), Error>, client_gone: bool) -> &'static str {
+/// Whether a fetch ended because its client went away: planning stopped for
+/// want of anyone waiting, or a write to the client failed (`disconnected`).
+/// Any other error, such as a pack that could not be read from object
+/// storage, is ours, even if the client left about then too.
+fn client_left(result: &Result<(), Error>, disconnected: bool) -> bool {
+    match result {
+        Err(Error::Stopped) => true,
+        Err(Error::Io(_)) => disconnected,
+        _ => false,
+    }
+}
+
+/// How a fetch ended, for the metrics.
+fn fetch_outcome(result: &Result<(), Error>, client_left: bool) -> &'static str {
     match result {
         Ok(()) => "sent",
-        Err(Error::Io(_)) if client_gone => "aborted",
+        Err(_) if client_left => "aborted",
         Err(_) => "error",
     }
 }
@@ -255,16 +263,22 @@ fn fetch_outcome(result: &Result<(), Error>, client_gone: bool) -> &'static str 
 /// stream just stop.
 fn finish_fetch(metrics: &Metrics, repo: &str, result: Result<(), Error>, out: &mut ChannelWriter, planning: &Planning, started: Instant) {
     // Settled before the error band goes out: a client that has read it hangs up.
-    let client_gone = out.disconnected || planning.abandoned();
-    if result.is_err() && !client_gone {
+    let client_left = client_left(&result, out.disconnected);
+    if result.is_err() && !client_left {
         let _ = out.flush();
     }
-    let outcome = fetch_outcome(&result, client_gone);
+    if let Some(took) = planning.planned {
+        metrics.fetch_planned(took);
+        if took >= LONG_PLAN {
+            tracing::info!(repo, ?took, "fetch took long to plan");
+        }
+    }
+    let outcome = fetch_outcome(&result, client_left);
     metrics.fetch(outcome, out.sent, started.elapsed());
     match result {
         Ok(()) => {}
         // The client hung up; nobody is left to tell.
-        Err(Error::Io(reason)) if client_gone => tracing::debug!(repo, "fetch aborted: {reason}"),
+        Err(e) if client_left => tracing::debug!(repo, "fetch aborted: {e}"),
         Err(e) => tracing::error!(repo, "fetch failed: {e}"),
     }
 }
@@ -319,34 +333,26 @@ struct Planning {
     slot: Option<OwnedSemaphorePermit>,
     /// Closed once the client has gone.
     tx: mpsc::Sender<std::io::Result<Bytes>>,
-    /// Set when a plan stopped because the client had gone.
-    abandoned: AtomicBool,
-    metrics: Arc<Metrics>,
-    repo: String,
+    /// Time spent planning so far, the shallow walk included; `None` for a
+    /// response that planned nothing.
+    planned: Option<Duration>,
 }
 
 impl Planning {
-    fn new(slot: Option<OwnedSemaphorePermit>, tx: mpsc::Sender<std::io::Result<Bytes>>, metrics: Arc<Metrics>, repo: String) -> Self {
-        Planning { slot, tx, abandoned: AtomicBool::new(false), metrics, repo }
-    }
-
-    fn abandoned(&self) -> bool {
-        self.abandoned.load(Ordering::Relaxed)
+    fn new(slot: Option<OwnedSemaphorePermit>, tx: mpsc::Sender<std::io::Result<Bytes>>) -> Self {
+        Planning { slot, tx, planned: None }
     }
 
     /// Times a part of planning that cannot be stopped, the shallow walk.
-    fn time<T>(&self, plan: impl FnOnce() -> T) -> T {
+    fn time<T>(&mut self, plan: impl FnOnce() -> T) -> T {
         let started = Instant::now();
         let result = plan();
-        self.planned(started.elapsed());
+        self.add(started.elapsed());
         result
     }
 
-    fn planned(&self, took: Duration) {
-        self.metrics.fetch_planned(took);
-        if took >= LONG_PLAN {
-            tracing::info!(repo = self.repo, ?took, "fetch took long to plan");
-        }
+    fn add(&mut self, took: Duration) {
+        *self.planned.get_or_insert(Duration::ZERO) += took;
     }
 
     /// Runs `plan`, which stops when the client goes away. With `keepalive`,
@@ -355,10 +361,9 @@ impl Planning {
     fn run<T>(&mut self, keepalive: bool, plan: impl FnOnce(Stop<'_>) -> T) -> T {
         let started = Instant::now();
         let last = AtomicU64::new(0);
-        let (tx, abandoned) = (&self.tx, &self.abandoned);
+        let tx = &self.tx;
         let stop = || {
             if tx.is_closed() {
-                abandoned.store(true, Ordering::Relaxed);
                 return true;
             }
             let now = started.elapsed().as_millis() as u64;
@@ -374,7 +379,7 @@ impl Planning {
         };
         let result = plan(&stop);
         self.slot = None;
-        self.planned(started.elapsed());
+        self.add(started.elapsed());
         result
     }
 }
@@ -709,7 +714,7 @@ pub(crate) async fn handle_v0(app: &App, repo: RepoState, body: Bytes) -> Result
     let slot = if fetch.done || fetch.shallow.deepens() { Some(plan_slot(app, &repo_name).await?) } else { None };
     let (tx, rx) = mpsc::channel(4);
     let metrics = app.metrics.clone();
-    let mut planning = Planning::new(slot, tx.clone(), app.metrics.clone(), repo_name.clone());
+    let mut planning = Planning::new(slot, tx.clone());
     tokio::task::spawn_blocking(move || {
         let mut out = ChannelWriter::new(tx);
         let started = std::time::Instant::now();
@@ -799,7 +804,7 @@ mod tests {
 
     use std::io::Write;
 
-    use super::{fetch_outcome, plan_slot, ChannelWriter};
+    use super::{client_left, fetch_outcome, plan_slot, ChannelWriter};
     use crate::{App, Options};
 
     #[test]
@@ -820,12 +825,17 @@ mod tests {
     }
 
     #[test]
-    fn an_io_error_is_the_clients_only_once_the_client_has_gone() {
+    fn a_fetch_is_put_down_to_its_client_only_when_the_client_is_what_failed() {
+        assert!(client_left(&Err(Error::Stopped), false));
+        assert!(client_left(&Err(Error::Io("client disconnected".into())), true));
+        // A read from object storage failed: ours, whatever the client did meanwhile.
+        assert!(!client_left(&Err(Error::Io("reading packs/p.pack: not found".into())), false));
+        assert!(!client_left(&Err(Error::Corrupt("bad delta".into())), true));
+        assert!(!client_left(&Ok(()), true));
+
         assert_eq!(fetch_outcome(&Ok(()), false), "sent");
-        assert_eq!(fetch_outcome(&Err(Error::Io("client disconnected".into())), true), "aborted");
-        // A read from object storage failed while the client still waited.
+        assert_eq!(fetch_outcome(&Err(Error::Stopped), true), "aborted");
         assert_eq!(fetch_outcome(&Err(Error::Io("reading packs/p.pack: not found".into())), false), "error");
-        assert_eq!(fetch_outcome(&Err(Error::Corrupt("bad delta".into())), true), "error");
     }
 
     #[tokio::test]

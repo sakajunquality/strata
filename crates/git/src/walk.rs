@@ -25,7 +25,7 @@ pub fn never() -> bool {
 
 fn check(stop: Stop<'_>) -> Result<()> {
     if stop() {
-        return Err(Error::Io("stopped: nobody is waiting for the result".into()));
+        return Err(Error::Stopped);
     }
     Ok(())
 }

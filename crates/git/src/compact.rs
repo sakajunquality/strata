@@ -495,7 +495,7 @@ mod tests {
         let history = history();
         let none = ShallowPlan::default();
         let stopped = walk::plan_fetch_until(&history.packs, &[history.commits[2]], &[], &none, &Filter::default(), &|| true);
-        assert!(matches!(stopped, Err(crate::Error::Io(_))));
+        assert!(matches!(stopped, Err(crate::Error::Stopped)));
     }
 
     #[test]
