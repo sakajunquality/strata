@@ -34,8 +34,12 @@ const FEED_POLL: Duration = Duration::from_secs(2);
 /// Events read from the feed at a time.
 const FEED_PAGE: usize = 1000;
 /// When a maintenance node weighs again a repository it could not weigh, or
-/// could not compact because another node held the lease.
+/// was asked to compact and did not (see `Queue::again`).
 const WEIGH_AGAIN: Duration = Duration::from_secs(30);
+/// Repositories a maintenance node weighs at most between two reads of the
+/// feed, besides those the feed names: a node starting among many
+/// repositories, or one that cannot reach storage, keeps up with the feed.
+const WEIGH_BATCH: usize = 100;
 
 /// Repositories waiting to be compacted. A repository pushed to many times
 /// while it waits is still compacted once.
@@ -59,9 +63,11 @@ pub(crate) struct Queue {
     /// from itself: an asked-for compaction could otherwise run beside one
     /// of the queue's, and let go of the lease the other still counts on.
     running: Mutex<HashSet<String>>,
-    /// Repositories a maintenance node did not compact because another node
-    /// held the lease, to be weighed again (see [`crate::Role::Maintain`]).
-    contended: Mutex<HashSet<String>>,
+    /// Repositories a maintenance node was asked to compact and did not: the
+    /// compaction failed, or ran into another under way (whose result may
+    /// not take in all this one was asked for). They are weighed again
+    /// later, see [`crate::Role::Maintain`].
+    again: Mutex<HashSet<String>>,
     /// Held for reading while a lease is being taken; the stop waits for
     /// those under way, so that none is taken after it let go of the rest.
     taking: tokio::sync::RwLock<()>,
@@ -109,6 +115,14 @@ impl App {
                 self.compactions.held.lock().unwrap().remove(lease);
             }
             Err(e) => tracing::warn!(lease, "releasing a maintenance lease failed: {e}"),
+        }
+    }
+
+    /// Has a maintenance node weigh the repository again later: nothing else
+    /// would ask for it before its next push.
+    fn weigh_again(&self, repo: &str) {
+        if self.options.role == crate::Role::Maintain && !self.stopping() {
+            self.compactions.again.lock().unwrap().insert(repo.to_string());
         }
     }
 
@@ -182,6 +196,7 @@ fn unix_now() -> i64 {
 pub async fn compact(app: &App, name: &str, full: bool) -> anyhow::Result<Option<CompactionReport>> {
     if !app.compactions.running.lock().unwrap().insert(name.to_string()) {
         tracing::info!(repo = name, "not compacting: this node is compacting the repository already");
+        app.weigh_again(name);
         return Ok(None);
     }
     let result = compact_once(app, name, full).await;
@@ -194,9 +209,7 @@ async fn compact_once(app: &App, name: &str, full: bool) -> anyhow::Result<Optio
     if !app.take_lease(&lease, COMPACTION_LEASE_SECS).await? {
         if !app.stopping() {
             tracing::info!(repo = name, "not compacting: another node holds the repository's compaction lease");
-            if app.options.role == crate::Role::Maintain {
-                app.compactions.contended.lock().unwrap().insert(name.to_string());
-            }
+            app.weigh_again(name);
         }
         return Ok(None);
     }
@@ -440,63 +453,76 @@ pub async fn wants_compaction(app: &App, name: &str) -> anyhow::Result<bool> {
 }
 
 /// What a maintenance node keeps to find the repositories to compact: where
-/// it is in the event feed, and the repositories to weigh again later.
+/// it is in the event feed, and the repositories to weigh besides those the
+/// feed names, each from when.
 struct Follower {
     cursor: Option<String>,
     later: HashMap<String, std::time::Instant>,
 }
 
+/// Repositories that could not be weighed in one round: told once, not each.
+#[derive(Default)]
+struct Failures {
+    count: usize,
+    first: Option<(String, String)>,
+}
+
 impl Follower {
-    /// Starts at the end of the feed and weighs every repository: what is due
-    /// from before is queued, and a push in between is seen twice rather than
-    /// not at all.
+    /// Starts at the end of the feed, with every repository to be weighed:
+    /// what is due from before is queued, and a push in between is seen
+    /// twice rather than not at all.
     async fn start(app: &App) -> anyhow::Result<Self> {
-        let mut follower = Follower { cursor: feed_end(app).await?, later: HashMap::new() };
-        for name in app.meta.list_repos().await? {
-            if app.stopping() {
-                break;
-            }
-            follower.weigh(app, &name).await;
-        }
-        Ok(follower)
+        let cursor = feed_end(app).await?;
+        let now = std::time::Instant::now();
+        let later = app.meta.list_repos().await?.into_iter().map(|name| (name, now)).collect();
+        Ok(Follower { cursor, later })
     }
 
     /// Queues the repository if it is due a compaction. One that cannot be
     /// weighed now is weighed again later, without holding up the others.
-    async fn weigh(&mut self, app: &App, repo: &str) {
+    async fn weigh(&mut self, app: &App, repo: &str, failures: &mut Failures) {
+        self.later.remove(repo);
         match wants_compaction(app, repo).await {
             Ok(true) => app.request_compaction(repo),
             Ok(false) => {}
             Err(e) => {
-                tracing::warn!(repo, "weighing a compaction failed, trying again later: {e:#}");
+                failures.count += 1;
+                failures.first.get_or_insert_with(|| (repo.to_string(), format!("{e:#}")));
                 self.later.insert(repo.to_string(), std::time::Instant::now() + WEIGH_AGAIN);
             }
         }
     }
 
-    /// Weighs again what is due for it, then the repositories that events
+    /// Weighs some of the repositories due for it, then those that events
     /// after the cursor name, moving the cursor past them.
     async fn poll(&mut self, app: &App) -> anyhow::Result<()> {
+        let mut failures = Failures::default();
+        let result = self.weigh_some(app, &mut failures).await;
+        if let Some((repo, error)) = failures.first {
+            tracing::warn!(repositories = failures.count, repo, "weighing a compaction failed, trying again later: {error}");
+        }
+        result
+    }
+
+    async fn weigh_some(&mut self, app: &App, failures: &mut Failures) -> anyhow::Result<()> {
         let now = std::time::Instant::now();
-        // Not compacted because another node held the lease: its compaction
-        // may have taken in less than this node was asked for.
-        for repo in app.compactions.contended.lock().unwrap().drain() {
+        for repo in std::mem::take(&mut *app.compactions.again.lock().unwrap()) {
             self.later.entry(repo).or_insert(now + WEIGH_AGAIN);
         }
-        let due: Vec<String> = self.later.iter().filter(|(_, at)| **at <= now).map(|(repo, _)| repo.clone()).collect();
+        let due: Vec<String> =
+            self.later.iter().filter(|(_, at)| **at <= now).map(|(repo, _)| repo.clone()).take(WEIGH_BATCH).collect();
         for repo in due {
-            self.later.remove(&repo);
-            self.weigh(app, &repo).await;
+            self.weigh(app, &repo, failures).await;
         }
         loop {
             let events = app.meta.list_events(self.cursor.as_deref(), FEED_PAGE).await?;
             let Some(last) = events.last() else { return Ok(()) };
             let repos: HashSet<&str> = events.iter().map(|event| event.repo.as_str()).collect();
             for repo in repos {
-                self.weigh(app, repo).await;
+                self.weigh(app, repo, failures).await;
             }
             self.cursor = Some(last.cursor.clone());
-            if events.len() < FEED_PAGE {
+            if events.len() < FEED_PAGE || app.stopping() {
                 return Ok(());
             }
         }
@@ -509,8 +535,8 @@ async fn feed_end(app: &App) -> anyhow::Result<Option<String>> {
     loop {
         let events = app.meta.list_events(cursor.as_deref(), FEED_PAGE).await?;
         match events.last() {
-            Some(last) => cursor = Some(last.cursor.clone()),
-            None => return Ok(cursor),
+            Some(last) if !app.stopping() => cursor = Some(last.cursor.clone()),
+            _ => return Ok(cursor),
         }
     }
 }
@@ -562,6 +588,7 @@ pub fn spawn_background(app: Arc<App>, sweep_every: Duration) {
                 }
                 if let Err(e) = compact(&compactor, &repo, false).await {
                     tracing::error!(repo, "compaction failed: {e:#}");
+                    compactor.weigh_again(&repo);
                 }
             }
         }
@@ -651,7 +678,7 @@ mod tests {
 
         assert!(meta.try_lease("compact/team/a", "another node", 600).await.unwrap());
         assert!(super::compact(&app, "team/a", false).await.unwrap().is_none());
-        assert_eq!(app.compactions.contended.lock().unwrap().iter().collect::<Vec<_>>(), ["team/a"]);
+        assert_eq!(app.compactions.again.lock().unwrap().iter().collect::<Vec<_>>(), ["team/a"]);
     }
 
     #[tokio::test]

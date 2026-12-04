@@ -155,8 +155,9 @@ at least one more with `--role maintain`, sent no traffic. A serving node
 then queues nothing; a maintenance node reads the event feed every two
 seconds and compacts each repository pushed to (or merged into, or imported
 into) that is due it, as the node that took the push would have. When it
-starts, it weighs every repository once. A repository it could not weigh, or
-whose lease another node held, it weighs again 30 seconds later. Pushes held
+starts, it also weighs every repository, a hundred every two seconds. A
+repository it could not weigh, or did not compact (the compaction failed, or
+another was under way), it weighs again 30 seconds later. Pushes held
 back for compaction (`--wait-at`) wait for the maintenance node. With no
 maintenance node running, nothing is compacted or swept. A forced merge
 (`POST /api/repos/<name>/compact`) runs on whichever node takes the request.
