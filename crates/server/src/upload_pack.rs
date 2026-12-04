@@ -231,20 +231,40 @@ async fn fetch(app: &App, repo: &RepoState, args: &[&[u8]]) -> Result<Body, Http
         let mut out = ChannelWriter { tx, buf: Vec::with_capacity(CHANNEL_CHUNK), sent: 0 };
         let started = std::time::Instant::now();
         let result = fetch_response(&packs, &fetch, &mut planning, &mut out).and_then(|()| out.flush().map_err(io_error));
-        let outcome = match &result {
-            Ok(()) => "sent",
-            Err(Error::Io(_)) => "aborted",
-            Err(_) => "error",
-        };
-        metrics.fetch(outcome, out.sent, started.elapsed());
-        match result {
-            Ok(()) => {}
-            // The client hung up; nobody is left to tell.
-            Err(Error::Io(reason)) => tracing::debug!(repo = repo_name, "fetch aborted: {reason}"),
-            Err(e) => tracing::error!(repo = repo_name, "fetch failed: {e}"),
-        }
+        finish_fetch(&metrics, &repo_name, result, &mut out, started.elapsed());
     });
     Ok(Body::from_stream(ReceiverStream::new(rx)))
+}
+
+/// How a fetch ended, for the metrics. An i/o error is the client's doing only
+/// when the client is gone by then: one that comes back while the client still
+/// waits (a pack that could not be read from object storage, say) is ours.
+fn fetch_outcome(result: &Result<(), Error>, client_gone: bool) -> &'static str {
+    match result {
+        Ok(()) => "sent",
+        Err(Error::Io(_)) if client_gone => "aborted",
+        Err(_) => "error",
+    }
+}
+
+/// Counts and logs the end of a fetch. When it failed with the client still
+/// there, whatever was written before the failure, the error band included,
+/// still sits in the writer's buffer: it is sent, so the client hears why
+/// instead of seeing the stream just stop.
+fn finish_fetch(metrics: &crate::metrics::Metrics, repo: &str, result: Result<(), Error>, out: &mut ChannelWriter, took: Duration) {
+    // Looked at before the error band goes out: a client that has read it hangs up.
+    let client_gone = out.tx.is_closed();
+    if result.is_err() && !client_gone {
+        let _ = out.flush();
+    }
+    let outcome = fetch_outcome(&result, client_gone);
+    metrics.fetch(outcome, out.sent, took);
+    match result {
+        Ok(()) => {}
+        // The client hung up; nobody is left to tell.
+        Err(Error::Io(reason)) if client_gone => tracing::debug!(repo, "fetch aborted: {reason}"),
+        Err(e) => tracing::error!(repo, "fetch failed: {e}"),
+    }
 }
 
 const CHANNEL_CHUNK: usize = 64 << 10;
@@ -626,17 +646,7 @@ pub(crate) async fn handle_v0(app: &App, repo: RepoState, body: Bytes) -> Result
         let mut out = ChannelWriter { tx, buf: Vec::with_capacity(CHANNEL_CHUNK), sent: 0 };
         let started = std::time::Instant::now();
         let result = respond_v0(&packs, &fetch, ack, sideband, negotiating, &mut planning, &mut out).and_then(|()| out.flush().map_err(io_error));
-        let outcome = match &result {
-            Ok(()) => "sent",
-            Err(Error::Io(_)) => "aborted",
-            Err(_) => "error",
-        };
-        metrics.fetch(outcome, out.sent, started.elapsed());
-        match result {
-            Ok(()) => {}
-            Err(Error::Io(reason)) => tracing::debug!(repo = repo_name, "fetch aborted: {reason}"),
-            Err(e) => tracing::error!(repo = repo_name, "fetch failed: {e}"),
-        }
+        finish_fetch(&metrics, &repo_name, result, &mut out, started.elapsed());
     });
     Ok(Body::from_stream(ReceiverStream::new(rx)))
 }
@@ -719,8 +729,19 @@ mod tests {
     use axum::http::StatusCode;
     use strata_store::{CacheConfig, MemoryMetaStore, PackStore};
 
-    use super::plan_slot;
+    use strata_git::Error;
+
+    use super::{fetch_outcome, plan_slot};
     use crate::{App, Options};
+
+    #[test]
+    fn an_io_error_is_the_clients_only_once_the_client_has_gone() {
+        assert_eq!(fetch_outcome(&Ok(()), false), "sent");
+        assert_eq!(fetch_outcome(&Err(Error::Io("client disconnected".into())), true), "aborted");
+        // A read from object storage failed while the client still waited.
+        assert_eq!(fetch_outcome(&Err(Error::Io("reading packs/p.pack: not found".into())), false), "error");
+        assert_eq!(fetch_outcome(&Err(Error::Corrupt("bad delta".into())), true), "error");
+    }
 
     #[tokio::test]
     async fn a_fetch_waits_for_a_slot_and_is_refused_when_none_frees_up() {
