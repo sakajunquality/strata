@@ -348,7 +348,9 @@ async fn compact_leased(app: &App, name: &str, full: bool) -> anyhow::Result<Opt
             Err(e) => return Err(e.into()),
         }
     }
-    // The pack just written was never visible.
+    // The pack just written was never visible. Abandoned, not done: what
+    // it was to merge may still want merging.
+    app.weigh_again(name);
     app.packs.delete(&repo.pool_id, &pack_id).await?;
     Ok(None)
 }
@@ -482,6 +484,7 @@ impl Follower {
     /// weighed now is weighed again later, without holding up the others.
     async fn weigh(&mut self, app: &App, repo: &str, failures: &mut Failures) {
         self.later.remove(repo);
+        app.compactions.again.lock().unwrap().remove(repo);
         match wants_compaction(app, repo).await {
             Ok(true) => app.request_compaction(repo),
             Ok(false) => {}
