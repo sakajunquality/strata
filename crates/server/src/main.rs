@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use object_store::local::LocalFileSystem;
 use object_store::prefix::PrefixStore;
 use object_store::ObjectStore;
-use strata_server::{host_key, router, serve_ssh, spawn_background, App, Metrics, Options};
+use strata_server::{host_key, router, serve_ssh, spawn_background, App, Metrics, Options, Role};
 use strata_store::{open_meta, CacheConfig, PackStore};
 
 #[derive(Parser)]
@@ -111,6 +111,18 @@ struct Args {
     /// Memory for loaded pack indexes, commit-graphs and bitmaps, in MiB.
     #[arg(long, env = "STRATA_INDEX_CACHE_MB", default_value_t = 2048)]
     index_cache_mb: u64,
+    /// What this node does: answer requests and do the background work
+    /// (compaction, sweeping) [all], answer requests only [serve], or do the
+    /// background work, for nodes that serve [maintain].
+    #[arg(long, env = "STRATA_ROLE", value_enum, default_value_t = RoleArg::All)]
+    role: RoleArg,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum RoleArg {
+    All,
+    Serve,
+    Maintain,
 }
 
 fn open_object_store(args: &Args) -> anyhow::Result<Arc<dyn ObjectStore>> {
@@ -182,7 +194,15 @@ async fn run() -> anyhow::Result<()> {
         event_retention: Duration::from_secs(args.event_retention_secs),
         max_fetch_plans: args.max_fetch_plans.unwrap_or(defaults.max_fetch_plans),
         fetch_queue: Duration::from_secs(args.fetch_queue_secs),
+        role: match args.role {
+            RoleArg::All => Role::All,
+            RoleArg::Serve => Role::Serve,
+            RoleArg::Maintain => Role::Maintain,
+        },
     };
+    if options.role == Role::Serve {
+        tracing::info!("serving only: compaction and sweeping are left to nodes with --role maintain");
+    }
     let meta = match &args.meta {
         Some(location) => open_meta(location).await,
         None => open_meta(&args.data_dir.join("meta.sqlite").to_string_lossy()).await,

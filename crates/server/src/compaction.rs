@@ -29,12 +29,18 @@ const ASK_AGAIN: Duration = Duration::from_secs(1);
 const ASKED_KEPT: usize = 64;
 /// Times a pruning compaction re-checks refs that keep moving before giving up.
 const COMMIT_ATTEMPTS: usize = 5;
+/// How often a maintenance node reads the event feed for repositories pushed to.
+const FEED_POLL: Duration = Duration::from_secs(2);
+/// Events read from the feed at a time.
+const FEED_PAGE: usize = 1000;
 
 /// Repositories waiting to be compacted. A repository pushed to many times
 /// while it waits is still compacted once.
 ///
 /// The queue is this node's alone, and goes with it: the node that sweeps
-/// queues again whatever has packs enough, see [`requeue_crowded`].
+/// queues again whatever has packs enough, see [`requeue_crowded`]. A node
+/// that does no maintenance keeps no queue: a maintenance node finds the
+/// repositories in the event feed instead, see [`crate::Role`].
 #[derive(Default)]
 pub(crate) struct Queue {
     pending: Mutex<HashSet<String>>,
@@ -105,6 +111,9 @@ impl App {
     }
 
     pub(crate) fn request_compaction(&self, repo: &str) {
+        if !self.options.role.maintains() {
+            return;
+        }
         self.compactions.pending.lock().unwrap().insert(repo.to_string());
         self.compactions.wake.notify_one();
     }
@@ -118,6 +127,9 @@ impl App {
         // Timed and queued under the one lock, so that asks a contended lock
         // held up cannot land closer together than that. (The queue's own
         // lock is taken inside it, never the other way round.)
+        if !self.options.role.maintains() {
+            return;
+        }
         let mut asked = self.compactions.asked.lock().unwrap();
         let now = std::time::Instant::now();
         if asked.get(repo).is_some_and(|at| now.duration_since(*at) < ASK_AGAIN) {
@@ -396,12 +408,95 @@ pub async fn requeue_crowded(app: &App) -> anyhow::Result<usize> {
     Ok(queued)
 }
 
+/// Whether a repository is due a compaction: it has `--compact-at` packs or
+/// more, or history enough that bitmaps are wanted and none of its packs has
+/// them (see [`crate::Options::bitmaps_from`]). What a push weighs before it
+/// asks, for a node that was not the one to take it.
+pub async fn wants_compaction(app: &App, name: &str) -> anyhow::Result<bool> {
+    let Some(repo) = app.meta.get_repo(name, &RefScope::none()).await? else { return Ok(false) };
+    if repo.packs.len() >= app.options.compact_at {
+        return Ok(true);
+    }
+    if app.options.bitmaps_from == 0 || repo.packs.is_empty() {
+        return Ok(false);
+    }
+    let files = app.packs.open_each(&repo.pool_id, &repo.packs).await?;
+    let objects = files.iter().map(|file| file.index().len()).sum();
+    Ok(files.iter().all(|file| file.bitmaps().is_none()) && app.options.wants_bitmaps(objects))
+}
+
+/// Queues the repositories that events after `cursor` name and that are due
+/// a compaction, and moves `cursor` past those events. Returns how many were
+/// queued.
+async fn follow_feed(app: &App, cursor: &mut Option<String>) -> anyhow::Result<usize> {
+    let mut queued = 0;
+    loop {
+        let events = app.meta.list_events(cursor.as_deref(), FEED_PAGE).await?;
+        let Some(last) = events.last() else { return Ok(queued) };
+        let repos: HashSet<&str> = events.iter().map(|event| event.repo.as_str()).collect();
+        for repo in repos {
+            if wants_compaction(app, repo).await? {
+                app.request_compaction(repo);
+                queued += 1;
+            }
+        }
+        // Moved only once every repository was weighed: a failure reads the page again.
+        *cursor = Some(last.cursor.clone());
+        if events.len() < FEED_PAGE {
+            return Ok(queued);
+        }
+    }
+}
+
+/// Where the event feed ends now.
+async fn feed_end(app: &App) -> anyhow::Result<Option<String>> {
+    let mut cursor = None;
+    loop {
+        let events = app.meta.list_events(cursor.as_deref(), FEED_PAGE).await?;
+        match events.last() {
+            Some(last) => cursor = Some(last.cursor.clone()),
+            None => return Ok(cursor),
+        }
+    }
+}
+
 /// Starts the maintenance loops: compaction of repositories that pushes have
 /// flagged, and periodic deletion of packs nothing refers to.
 ///
 /// Safe to run on every node: leases in the metadata store keep nodes from
-/// duplicating each other's work.
+/// duplicating each other's work. Starts nothing on a node that only serves;
+/// on a maintenance node, also follows the event feed for repositories that
+/// other nodes took pushes for, see [`crate::Role`].
 pub fn spawn_background(app: Arc<App>, sweep_every: Duration) {
+    match app.options.role {
+        crate::Role::Serve => return,
+        crate::Role::Maintain => {
+            let follower = app.clone();
+            tokio::spawn(async move {
+                // From the end: what is due from before is queued by the sweep (see requeue_crowded).
+                let mut cursor = loop {
+                    match feed_end(&follower).await {
+                        Ok(cursor) => break cursor,
+                        Err(e) => tracing::error!("finding the end of the event feed failed: {e:#}"),
+                    }
+                    tokio::time::sleep(FEED_POLL).await;
+                    if follower.stopping() {
+                        return;
+                    }
+                };
+                loop {
+                    tokio::time::sleep(FEED_POLL).await;
+                    if follower.stopping() {
+                        return;
+                    }
+                    if let Err(e) = follow_feed(&follower, &mut cursor).await {
+                        tracing::error!("looking for repositories to compact in the event feed failed: {e:#}");
+                    }
+                }
+            });
+        }
+        crate::Role::All => {}
+    }
     let compactor = app.clone();
     tokio::spawn(async move {
         loop {
@@ -478,6 +573,18 @@ mod tests {
         // And a push that adds a pack asks as it always did.
         app.request_compaction("team/a");
         assert_eq!(taken(&app), ["team/a"]);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_only_serves_queues_nothing() {
+        let packs = PackStore::new(Arc::new(object_store::memory::InMemory::new()), CacheConfig::default());
+        let options = Options { role: crate::Role::Serve, ..Options::default() };
+        let app = App::new(Arc::new(MemoryMetaStore::default()), packs, options);
+
+        app.request_compaction("team/a");
+        app.request_compaction_soon("team/b");
+        assert_eq!(app.compactions_pending(), 0);
+        assert!(app.compactions.asked.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
