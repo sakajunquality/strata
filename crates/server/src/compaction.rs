@@ -126,8 +126,9 @@ impl App {
         if asked.len() >= ASKED_KEPT {
             asked.retain(|_, at| now.duration_since(*at) < ASK_AGAIN);
         }
-        asked.insert(repo.to_string(), now);
         self.request_compaction(repo);
+        // The time it was queued at, not the time it was let through.
+        asked.insert(repo.to_string(), std::time::Instant::now());
     }
 }
 
