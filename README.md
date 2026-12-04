@@ -67,7 +67,8 @@ Every push adds a pack, and every request costs as much as the repository
 has packs. Pushes that come faster than compaction merges their packs would
 pile them up without end, each making the next one slower, so a push that
 finds 64 packs or more (`--wait-at`) asks for a compaction and waits for it,
-up to ten seconds, before it goes on. Under a steady stream of pushes that
+up to ten seconds, before it goes on (on a node that only serves, it waits
+for the maintenance node's). Under a steady stream of pushes that
 keeps the pack count, and with it the time a push takes, level.
 
 A compaction holds a lease on its repository, so that two nodes do not do the
@@ -76,7 +77,13 @@ to stop lets go of its leases at once and starts nothing new; one that dies
 without a word holds up compaction of its repositories for two minutes at
 most. The repositories waiting are kept in the memory of the node that took
 their pushes, so the node that sweeps (every minute) queues again every
-repository with `--compact-at` packs or more.
+repository with `--compact-at` packs or more. Nodes that only serve keep no
+such queue; see `--role` below.
+
+Compaction can be kept off the nodes that answer requests (`--role`, below):
+a full merge of a large repository takes minutes and memory in proportion to
+it, and starts over if its node is stopped halfway, as nodes that scale with
+traffic and are replaced at every deployment often are.
 
 Pruning is safe against concurrent pushes: a push commits only if no objects
 were removed since it checked its history, and re-checks otherwise; a pruning
@@ -142,11 +149,29 @@ the schema, once).
 
 Node clocks time leases and grace periods; keep them within seconds of each other.
 
+Every node compacts and sweeps by default (`--role all`). To keep that work
+off the nodes that answer requests, start those with `--role serve` and run
+at least one more with `--role maintain`, sent no traffic. A serving node
+then queues nothing; a maintenance node reads the event feed every two
+seconds and compacts each repository pushed to (or merged into, or imported
+into) that is due it: with `--compact-at` packs or more, or (counting every
+pack, where the node that took the push counts what it brought) history
+enough for bitmaps and none yet. When it
+starts, it also weighs every repository, a hundred every two seconds. A
+repository it could not weigh, or did not compact (the compaction failed, or
+another was under way), it weighs again 30 seconds later. Events must be
+kept (`--event-retention-secs`, a week by default) longer than the
+maintenance node can fall behind the feed, or a push can go unseen until the
+next one. Pushes held
+back for compaction (`--wait-at`) wait for the maintenance node. With no
+maintenance node running, nothing is compacted or swept. A forced merge
+(`POST /api/repos/<name>/compact`) runs on whichever node takes the request.
+
 Where arguments are awkward (a container platform that only sets variables),
 the same choices can be made in the environment: `STRATA_LISTEN`,
-`STRATA_DATA_DIR`, `STRATA_META`, `STRATA_OBJECT_STORE`, `STRATA_SCRATCH_DIR`
-`STRATA_BLOCK_CACHE_MB`, `STRATA_OBJECT_CACHE_MB`, `STRATA_INDEX_CACHE_MB` and
-`STRATA_MAX_FETCH_PLANS`.
+`STRATA_DATA_DIR`, `STRATA_META`, `STRATA_OBJECT_STORE`, `STRATA_SCRATCH_DIR`,
+`STRATA_BLOCK_CACHE_MB`, `STRATA_OBJECT_CACHE_MB`, `STRATA_INDEX_CACHE_MB`,
+`STRATA_MAX_FETCH_PLANS` and `STRATA_ROLE`.
 [examples/cloud-run](examples/cloud-run) runs the server and the hub that way
 on Cloud Run, with Spanner and Cloud Storage.
 
@@ -347,7 +372,7 @@ scrape_configs:
 | `strata_ssh_commands_total{service,result}`, `strata_ssh_command_duration_seconds{service}` | Commands over SSH (`upload-pack`, `receive-pack`, `other`): `ok`, `refused` or `aborted` (the client left). Their fetches and pushes are counted in the rows around this one too. |
 | `strata_lfs_objects_total{op}`, `strata_lfs_bytes_total{op}` | Large files sent out (`download`) and taken in (`upload`). |
 | `strata_pushes_total{result}`, `strata_push_bytes_total`, `strata_push_wait_seconds` | Pushes `accepted` or `rejected`, the pack data they brought, and how long they were held back for compaction (`--wait-at`). |
-| `strata_compactions_total{result}`, `strata_compaction_duration_seconds`, `strata_compaction_objects_total`, `strata_compactions_pending` | Compaction: runs that `merged` packs, found `nothing` to do or ended in `error`, and the repositories waiting. |
+| `strata_compactions_total{result}`, `strata_compaction_duration_seconds`, `strata_compaction_objects_total`, `strata_compactions_pending` | Compaction: runs that `merged` packs, found `nothing` to do or ended in `error`, and the repositories waiting (always 0 on a node with `--role serve`). |
 | `strata_hook_requests_total{hook,result}`, `strata_hook_duration_seconds{hook}`, `strata_authz_cache_total{result}` | The application's `authz` and `pre-receive` hooks, and how often an authorization was answered from memory. |
 | `strata_meta_requests_total{op,result}`, `strata_meta_duration_seconds{op}` | Calls to the metadata store. `conflict` is a change that lost to a concurrent one. |
 | `strata_object_store_requests_total{op,result}`, `strata_object_store_duration_seconds{op}`, `strata_object_store_bytes_total{direction}` | Calls to object storage, and the bytes `read` and `written`. |

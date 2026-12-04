@@ -21,7 +21,7 @@ This repository gives the experiment three things:
   arguments, so the options a deployment has to choose can all be given
   that way: `STRATA_META`, `STRATA_OBJECT_STORE`, `STRATA_DATA_DIR`,
   `STRATA_SCRATCH_DIR`, `STRATA_LISTEN`, `STRATA_PUBLIC_URL`, the three
-  `STRATA_*_CACHE_MB`, and the hooks and secrets as before.
+  `STRATA_*_CACHE_MB`, `STRATA_ROLE`, and the hooks and secrets as before.
 - **An image of the hub** (`examples/hub/Dockerfile`). With `HUB_DB_REPLICA`
   set it runs under [Litestream](https://litestream.io), which fetches the
   SQLite file from the bucket when an instance starts and copies every
@@ -77,7 +77,11 @@ This repository gives the experiment three things:
 - **Work between requests.** Compaction runs after the push that asked for
   it has been answered, so both services keep their CPU when idle
   (instance-based billing). An instance that is shut down mid-compaction
-  leaves a lease to expire and a pack to be collected, as any crash would.
+  lets go of its lease and leaves a pack to be collected; the compaction
+  starts over elsewhere. With large repositories, give strata
+  `STRATA_ROLE=serve` and run one more instance of the same image with
+  `STRATA_ROLE=maintain` as a worker pool (no traffic, not scaled down), so
+  that compaction is not cut short by scaling or slowed by requests.
 - **One hub.** Its SQLite file allows one writer. Litestream copies changes
   every five seconds and once more on a clean stop, so a crash can lose the
   last five seconds. During a rollout the old instance and the new overlap

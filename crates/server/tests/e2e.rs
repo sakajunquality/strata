@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use object_store::memory::InMemory;
-use strata_server::{compact, requeue_crowded, router, spawn_background, sweep, sweep_orphans, App, Options};
-use strata_store::{CacheConfig, MemoryMetaStore, PackStore};
+use strata_server::{compact, requeue_crowded, router, spawn_background, sweep, sweep_orphans, App, Options, Role};
+use strata_store::{CacheConfig, MemoryMetaStore, MetaStore, PackStore};
 
 fn git_in(dir: &Path, args: &[&str]) -> std::process::Output {
     git_with(dir, args, &[])
@@ -711,6 +711,85 @@ async fn a_large_push_gets_bitmaps_without_being_asked() {
 
     let (dir, remote) = (tmp.path().to_path_buf(), format!("{base}/acme/big.git"));
     tokio::task::spawn_blocking(move || clone_and_check(&dir, &remote, "clone", &head, "4")).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_maintenance_node_compacts_what_serving_nodes_took() {
+    // Two nodes on the same metadata and storage: one takes the pushes, the other compacts.
+    let meta = Arc::new(MemoryMetaStore::default());
+    let objects = Arc::new(InMemory::new());
+    let node = |role: Role| {
+        let options = Options { auto_create: true, compact_at: 3, bitmaps_from: 10, gc_grace: Duration::ZERO, role, ..Options::default() };
+        Arc::new(App::new(meta.clone(), PackStore::new(objects.clone(), CacheConfig::default()), options))
+    };
+    let (serving, maintaining) = (node(Role::Serve), node(Role::Maintain));
+    let tmp = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let served = serving.clone();
+    tokio::spawn(async move { axum::serve(listener, router(served)).await.unwrap() });
+    spawn_background(serving.clone(), Duration::from_millis(50));
+
+    // Pushed while no maintenance node runs: found when one starts, though below --compact-at.
+    let (dir, early) = (tmp.path().to_path_buf(), format!("{base}/acme/early.git"));
+    tokio::task::spawn_blocking(move || {
+        let work = dir.join("early");
+        std::fs::create_dir(&work).unwrap();
+        git(&work, &["init", "-q", "-b", "main"]);
+        for n in 1..=4 {
+            std::fs::write(work.join("file.txt"), format!("early {n}\n")).unwrap();
+            commit_on(&work, n, &format!("early {n}"));
+        }
+        git(&work, &["push", "-q", &early, "main"]);
+    })
+    .await
+    .unwrap();
+    // Sweeping is held off (the sweep lease is taken): what is compacted below was found by the
+    // maintenance node itself, in the repositories when it started and in the event feed after.
+    assert!(meta.try_lease("sweep", "elsewhere", 3600).await.unwrap());
+    spawn_background(maintaining.clone(), Duration::from_millis(50));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let (dir, crowded, big) = (tmp.path().to_path_buf(), format!("{base}/acme/crowded.git"), format!("{base}/acme/big.git"));
+    let head = tokio::task::spawn_blocking(move || {
+        let work = dir.join("work");
+        std::fs::create_dir(&work).unwrap();
+        git(&work, &["init", "-q", "-b", "main"]);
+        let mut head = String::new();
+        for n in 1..=5 {
+            std::fs::write(work.join("file.txt"), format!("version {n}\n")).unwrap();
+            head = commit_on(&work, n, &format!("commit {n}"));
+            git(&work, &["push", "-q", &crowded, "main"]);
+        }
+        // Fifteen objects in one pack: below --compact-at, but wanting bitmaps.
+        git(&work, &["push", "-q", &big, "main"]);
+        head
+    })
+    .await
+    .unwrap();
+
+    let bitmapped = |name: &'static str| {
+        let app = maintaining.clone();
+        async move {
+            let repo = app.meta.get_repo(name, &strata_store::RefScope::none()).await.unwrap().unwrap();
+            let packs = app.packs.open_each(&repo.pool_id, &repo.packs).await.unwrap();
+            (packs.len(), packs.iter().any(|pack| pack.bitmaps().is_some()))
+        }
+    };
+    let mut state = ((usize::MAX, false), (usize::MAX, false), (usize::MAX, false));
+    for _ in 0..200 {
+        state = (bitmapped("acme/crowded").await, bitmapped("acme/big").await, bitmapped("acme/early").await);
+        if state.0 .0 < 3 && state.1 .1 && state.2 .1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(state.0 .0 < 3, "still {} packs", state.0 .0);
+    assert_eq!(state.1, (1, true), "the large push was not given bitmaps");
+    assert_eq!(state.2, (1, true), "what was pushed before the maintenance node started was not found");
+
+    let (dir, remote) = (tmp.path().to_path_buf(), format!("{base}/acme/crowded.git"));
+    tokio::task::spawn_blocking(move || clone_and_check(&dir, &remote, "clone", &head, "5")).await.unwrap();
 }
 
 /// Calls the HTTP API and returns the status code and body.

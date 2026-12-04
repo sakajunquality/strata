@@ -28,7 +28,7 @@ mod ssh;
 mod upload_pack;
 
 use auth::Access;
-pub use compaction::{compact, requeue_crowded, spawn_background, sweep, sweep_orphans, CompactionReport};
+pub use compaction::{compact, requeue_crowded, spawn_background, sweep, sweep_orphans, wants_compaction, CompactionReport};
 pub use metrics::Metrics;
 pub use ssh::{host_key, serve_ssh};
 
@@ -90,6 +90,36 @@ pub struct Options {
     pub max_fetch_plans: usize,
     /// How long a fetch waits for a slot before it is refused with 503.
     pub fetch_queue: Duration,
+    /// What this node does besides answering requests, see [`Role`].
+    pub role: Role,
+}
+
+/// Whether a node does the background work (compaction, and deleting what
+/// nobody refers to any more) as well as answering requests.
+///
+/// A compaction of a large repository takes minutes and as much memory as
+/// the repository has objects to merge, and it starts over if the node stops
+/// halfway. Nodes that are scaled with the traffic and replaced at every
+/// deployment are not where it is best done: `Serve` nodes leave it to
+/// `Maintain` nodes, of which there must be at least one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Role {
+    /// Answers requests and does the background work.
+    #[default]
+    All,
+    /// Answers requests only.
+    Serve,
+    /// Does the background work, and finds what to compact by following the
+    /// event feed, as it is told nothing by the nodes that take the pushes.
+    /// Answers requests too, but is meant to be sent none.
+    Maintain,
+}
+
+impl Role {
+    /// Whether this node compacts and sweeps.
+    pub fn maintains(self) -> bool {
+        self != Role::Serve
+    }
 }
 
 impl Options {
@@ -120,6 +150,7 @@ impl Default for Options {
             event_retention: Duration::from_secs(7 * 24 * 3600),
             max_fetch_plans: std::thread::available_parallelism().map_or(4, usize::from),
             fetch_queue: Duration::from_secs(120),
+            role: Role::All,
         }
     }
 }
