@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -16,7 +17,7 @@ use strata_store::{RefScope, RepoState};
 use tokio::sync::{mpsc, OwnedSemaphorePermit};
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::{blocking, App, HttpError};
+use crate::{blocking, App, HttpError, Metrics};
 
 pub(crate) const AGENT: &str = "strata/0.1";
 
@@ -226,7 +227,7 @@ async fn fetch(app: &App, repo: &RepoState, args: &[&[u8]]) -> Result<Body, Http
     // letting the pack pile up in memory.
     let (tx, rx) = mpsc::channel(4);
     let metrics = app.metrics.clone();
-    let mut planning = Planning { slot, tx: tx.clone() };
+    let mut planning = Planning { slot, tx: tx.clone(), metrics: app.metrics.clone() };
     tokio::task::spawn_blocking(move || {
         let mut out = ChannelWriter { tx, buf: Vec::with_capacity(CHANNEL_CHUNK), sent: 0 };
         let started = std::time::Instant::now();
@@ -251,7 +252,7 @@ fn fetch_outcome(result: &Result<(), Error>, client_gone: bool) -> &'static str 
 /// there, whatever was written before the failure, the error band included,
 /// still sits in the writer's buffer: it is sent, so the client hears why
 /// instead of seeing the stream just stop.
-fn finish_fetch(metrics: &crate::metrics::Metrics, repo: &str, result: Result<(), Error>, out: &mut ChannelWriter, took: Duration) {
+fn finish_fetch(metrics: &Metrics, repo: &str, result: Result<(), Error>, out: &mut ChannelWriter, took: Duration) {
     // Looked at before the error band goes out: a client that has read it hangs up.
     let client_gone = out.tx.is_closed();
     if result.is_err() && !client_gone {
@@ -272,8 +273,15 @@ const CHANNEL_CHUNK: usize = 64 << 10;
 /// Waits for a slot to plan a fetch in, see [`crate::Options::max_fetch_plans`].
 async fn plan_slot(app: &App) -> Result<OwnedSemaphorePermit, HttpError> {
     let started = Instant::now();
-    match tokio::time::timeout(app.options.fetch_queue, app.fetch_plans.clone().acquire_owned()).await {
-        Ok(Ok(slot)) => Ok(slot),
+    let slot = tokio::time::timeout(app.options.fetch_queue, app.fetch_plans.clone().acquire_owned()).await;
+    app.metrics.fetch_queued(started.elapsed());
+    match slot {
+        Ok(Ok(slot)) => {
+            if started.elapsed() >= LONG_WAIT {
+                tracing::info!(waited = ?started.elapsed(), "fetch waited for a slot to be planned in");
+            }
+            Ok(slot)
+        }
         // Never closed; a timeout is the one way here.
         _ => {
             app.metrics.fetch("busy", 0, started.elapsed());
@@ -282,6 +290,11 @@ async fn plan_slot(app: &App) -> Result<OwnedSemaphorePermit, HttpError> {
         }
     }
 }
+
+/// A wait for a planning slot, or a plan, this long is logged: what a slow
+/// fetch spent its time on.
+const LONG_WAIT: Duration = Duration::from_secs(1);
+const LONG_PLAN: Duration = Duration::from_secs(10);
 
 /// How often an empty packet goes out while a fetch is planned, as git's
 /// own `uploadpack.keepAlive` does: proxies and clients that give up on a
@@ -298,6 +311,7 @@ struct Planning {
     slot: Option<OwnedSemaphorePermit>,
     /// Closed once the client has gone.
     tx: mpsc::Sender<std::io::Result<Bytes>>,
+    metrics: Arc<Metrics>,
 }
 
 impl Planning {
@@ -325,6 +339,11 @@ impl Planning {
         };
         let result = plan(&stop);
         self.slot = None;
+        let took = started.elapsed();
+        self.metrics.fetch_planned(took);
+        if took >= LONG_PLAN {
+            tracing::info!(?took, "fetch took long to plan");
+        }
         result
     }
 }
@@ -641,7 +660,7 @@ pub(crate) async fn handle_v0(app: &App, repo: RepoState, body: Bytes) -> Result
     let slot = if fetch.done || fetch.shallow.deepens() { Some(plan_slot(app).await?) } else { None };
     let (tx, rx) = mpsc::channel(4);
     let metrics = app.metrics.clone();
-    let mut planning = Planning { slot, tx: tx.clone() };
+    let mut planning = Planning { slot, tx: tx.clone(), metrics: app.metrics.clone() };
     tokio::task::spawn_blocking(move || {
         let mut out = ChannelWriter { tx, buf: Vec::with_capacity(CHANNEL_CHUNK), sent: 0 };
         let started = std::time::Instant::now();
