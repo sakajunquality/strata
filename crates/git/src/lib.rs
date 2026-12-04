@@ -37,6 +37,9 @@ pub enum Error {
     Request(String),
     #[error("i/o: {0}")]
     Io(String),
+    /// Work given up because its [`walk::Stop`] said nobody waits for it any more.
+    #[error("stopped: nobody is waiting for the result")]
+    Stopped,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

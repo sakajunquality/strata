@@ -35,6 +35,8 @@ pub struct Metrics {
     fetches: IntCounterVec,
     fetch_bytes: IntCounter,
     fetch_seconds: Histogram,
+    fetch_queue_seconds: Histogram,
+    fetch_plan_seconds: Histogram,
     ssh: IntCounterVec,
     lfs: IntCounterVec,
     lfs_bytes: IntCounterVec,
@@ -111,6 +113,8 @@ impl Metrics {
             fetches: counters("strata_fetches_total", "Fetch responses, by whether they were written to the end.", &["result"]),
             fetch_bytes: counter("strata_fetch_bytes_total", "Bytes sent in fetch responses."),
             fetch_seconds: histogram("strata_fetch_duration_seconds", "Time to produce and send a fetch response, at the pace the client reads it."),
+            fetch_queue_seconds: histogram("strata_fetch_queue_seconds", "Time fetches waited for a slot to be planned in (--max-fetch-plans), refused ones included."),
+            fetch_plan_seconds: histogram("strata_fetch_plan_seconds", "Time taken to plan fetches: to work out what to send, before the pack is written."),
             ssh: counters("strata_ssh_commands_total", "Commands run over SSH, by service and whether they ran to the end (ok), were turned down (refused) or lost their client (aborted).", &["service", "result"]),
             ssh_seconds: histograms("strata_ssh_command_duration_seconds", "Time from a command's arrival over SSH to its end, at the pace of the client.", &["service"]),
             lfs: counters("strata_lfs_objects_total", "Large files (Git LFS) sent out (download) and taken in (upload).", &["op"]),
@@ -151,6 +155,14 @@ impl Metrics {
     pub(crate) fn push(&self, result: &str, bytes: u64) {
         self.pushes.with_label_values(&[result]).inc();
         self.push_bytes.inc_by(bytes);
+    }
+
+    pub(crate) fn fetch_queued(&self, waited: Duration) {
+        self.fetch_queue_seconds.observe(waited.as_secs_f64());
+    }
+
+    pub(crate) fn fetch_planned(&self, took: Duration) {
+        self.fetch_plan_seconds.observe(took.as_secs_f64());
     }
 
     pub(crate) fn push_waited(&self, waited: Duration) {

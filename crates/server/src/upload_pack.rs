@@ -16,7 +16,7 @@ use strata_store::{RefScope, RepoState};
 use tokio::sync::{mpsc, OwnedSemaphorePermit};
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::{blocking, App, HttpError};
+use crate::{blocking, App, HttpError, Metrics};
 
 pub(crate) const AGENT: &str = "strata/0.1";
 
@@ -219,49 +219,104 @@ async fn fetch(app: &App, repo: &RepoState, args: &[&[u8]]) -> Result<Body, Http
         let (packs, haves) = (packs.clone(), fetch.haves.clone());
         blocking(move || haves.iter().any(|oid| packs.contains(oid))).await?
     };
-    let slot = if plans { Some(plan_slot(app).await?) } else { None };
+    let slot = if plans { Some(plan_slot(app, &repo_name).await?) } else { None };
 
     // The response is produced on a blocking thread and streamed through a
     // bounded channel, so a slow client holds back the producer instead of
     // letting the pack pile up in memory.
     let (tx, rx) = mpsc::channel(4);
     let metrics = app.metrics.clone();
-    let mut planning = Planning { slot, tx: tx.clone() };
+    let mut planning = Planning::new(slot, tx.clone());
     tokio::task::spawn_blocking(move || {
-        let mut out = ChannelWriter { tx, buf: Vec::with_capacity(CHANNEL_CHUNK), sent: 0 };
+        let mut out = ChannelWriter::new(tx);
         let started = std::time::Instant::now();
         let result = fetch_response(&packs, &fetch, &mut planning, &mut out).and_then(|()| out.flush().map_err(io_error));
-        let outcome = match &result {
-            Ok(()) => "sent",
-            Err(Error::Io(_)) => "aborted",
-            Err(_) => "error",
-        };
-        metrics.fetch(outcome, out.sent, started.elapsed());
-        match result {
-            Ok(()) => {}
-            // The client hung up; nobody is left to tell.
-            Err(Error::Io(reason)) => tracing::debug!(repo = repo_name, "fetch aborted: {reason}"),
-            Err(e) => tracing::error!(repo = repo_name, "fetch failed: {e}"),
-        }
+        finish_fetch(&metrics, &repo_name, result, &mut out, &planning, started);
     });
     Ok(Body::from_stream(ReceiverStream::new(rx)))
 }
 
+/// Whether a fetch ended because its client went away: planning stopped for
+/// want of anyone waiting, or a write to the client failed (`disconnected`).
+/// Any other error, such as a pack that could not be read from object
+/// storage, is ours, even if the client left about then too.
+fn client_left(result: &Result<(), Error>, disconnected: bool) -> bool {
+    match result {
+        Err(Error::Stopped) => true,
+        Err(Error::Io(_)) => disconnected,
+        _ => false,
+    }
+}
+
+/// How a fetch ended, for the metrics.
+fn fetch_outcome(result: &Result<(), Error>, client_left: bool) -> &'static str {
+    match result {
+        Ok(()) => "sent",
+        Err(_) if client_left => "aborted",
+        Err(_) => "error",
+    }
+}
+
+/// Counts and logs the end of a fetch. When it failed on our side, whatever
+/// was written before the failure, the error band included, still sits in the
+/// writer's buffer: it is sent, so the client hears why instead of seeing the
+/// stream just stop.
+fn finish_fetch(metrics: &Metrics, repo: &str, result: Result<(), Error>, out: &mut ChannelWriter, planning: &Planning, started: Instant) {
+    // Settled before the error band goes out: a client that has read it hangs up.
+    let client_left = client_left(&result, out.disconnected);
+    if result.is_err() && !client_left {
+        let _ = out.flush();
+    }
+    if let Some(took) = planning.planned {
+        metrics.fetch_planned(took);
+        if took >= LONG_PLAN {
+            tracing::info!(repo, ?took, "fetch took long to plan");
+        }
+    }
+    let outcome = fetch_outcome(&result, client_left);
+    metrics.fetch(outcome, out.sent, started.elapsed());
+    match result {
+        Ok(()) => {}
+        // The client hung up; nobody is left to tell.
+        Err(e) if client_left => tracing::debug!(repo, "fetch aborted: {e}"),
+        Err(e) => tracing::error!(repo, "fetch failed: {e}"),
+    }
+}
+
 const CHANNEL_CHUNK: usize = 64 << 10;
 
+/// What a client is told on the error band when a pack fails part way.
+fn error_band() -> Vec<u8> {
+    let mut band = Vec::new();
+    pktline::write_sideband(&mut band, 3, b"internal error while building the pack\n");
+    band
+}
+
 /// Waits for a slot to plan a fetch in, see [`crate::Options::max_fetch_plans`].
-async fn plan_slot(app: &App) -> Result<OwnedSemaphorePermit, HttpError> {
+async fn plan_slot(app: &App, repo: &str) -> Result<OwnedSemaphorePermit, HttpError> {
     let started = Instant::now();
-    match tokio::time::timeout(app.options.fetch_queue, app.fetch_plans.clone().acquire_owned()).await {
-        Ok(Ok(slot)) => Ok(slot),
+    let slot = tokio::time::timeout(app.options.fetch_queue, app.fetch_plans.clone().acquire_owned()).await;
+    app.metrics.fetch_queued(started.elapsed());
+    match slot {
+        Ok(Ok(slot)) => {
+            if started.elapsed() >= LONG_WAIT {
+                tracing::info!(repo, waited = ?started.elapsed(), "fetch waited for a slot to be planned in");
+            }
+            Ok(slot)
+        }
         // Never closed; a timeout is the one way here.
         _ => {
             app.metrics.fetch("busy", 0, started.elapsed());
-            tracing::warn!(waited = ?started.elapsed(), "fetch refused: no slot to plan it in freed up");
+            tracing::warn!(repo, waited = ?started.elapsed(), "fetch refused: no slot to plan it in freed up");
             Err(HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "the server is busy with other fetches; try again"))
         }
     }
 }
+
+/// A wait for a planning slot, or a plan, this long is logged: what a slow
+/// fetch spent its time on.
+const LONG_WAIT: Duration = Duration::from_secs(1);
+const LONG_PLAN: Duration = Duration::from_secs(10);
 
 /// How often an empty packet goes out while a fetch is planned, as git's
 /// own `uploadpack.keepAlive` does: proxies and clients that give up on a
@@ -278,9 +333,34 @@ struct Planning {
     slot: Option<OwnedSemaphorePermit>,
     /// Closed once the client has gone.
     tx: mpsc::Sender<std::io::Result<Bytes>>,
+    /// Time spent planning so far, the shallow walk included; `None` for a
+    /// response that planned nothing.
+    planned: Option<Duration>,
 }
 
 impl Planning {
+    fn new(slot: Option<OwnedSemaphorePermit>, tx: mpsc::Sender<std::io::Result<Bytes>>) -> Self {
+        Planning { slot, tx, planned: None }
+    }
+
+    /// Works out a shallow fetch's boundary, timed with the rest of the plan
+    /// (it cannot be stopped part way). A fetch that does not deepen has
+    /// nothing to walk, and nothing is timed for it: a round of negotiation
+    /// plans nothing.
+    fn shallow(&mut self, packs: &PackSet, fetch: &Fetch) -> Result<ShallowPlan, Error> {
+        if !fetch.shallow.deepens() {
+            return walk::plan_shallow(packs, &fetch.wants, &fetch.shallow);
+        }
+        let started = Instant::now();
+        let plan = walk::plan_shallow(packs, &fetch.wants, &fetch.shallow);
+        self.add(started.elapsed());
+        plan
+    }
+
+    fn add(&mut self, took: Duration) {
+        *self.planned.get_or_insert(Duration::ZERO) += took;
+    }
+
     /// Runs `plan`, which stops when the client goes away. With `keepalive`,
     /// the response is inside band 1 of a pack, where an empty packet may
     /// go out between the others (nothing else is written while planning).
@@ -305,6 +385,7 @@ impl Planning {
         };
         let result = plan(&stop);
         self.slot = None;
+        self.add(started.elapsed());
         result
     }
 }
@@ -315,6 +396,21 @@ struct ChannelWriter {
     buf: Vec<u8>,
     /// Bytes handed to the response so far.
     sent: u64,
+    /// Set when a chunk could not be handed over: the client had gone.
+    disconnected: bool,
+}
+
+impl ChannelWriter {
+    fn new(tx: mpsc::Sender<std::io::Result<Bytes>>) -> Self {
+        ChannelWriter { tx, buf: Vec::with_capacity(CHANNEL_CHUNK), sent: 0, disconnected: false }
+    }
+
+    /// Adds `data` to the buffer without sending anything: for the last
+    /// words of a fetch that failed, sent (or not) once the failure is
+    /// accounted for, see [`finish_fetch`].
+    fn hold(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+    }
 }
 
 impl Write for ChannelWriter {
@@ -331,8 +427,13 @@ impl Write for ChannelWriter {
             return Ok(());
         }
         let chunk = Bytes::from(std::mem::replace(&mut self.buf, Vec::with_capacity(CHANNEL_CHUNK)));
-        self.sent += chunk.len() as u64;
-        self.tx.blocking_send(Ok(chunk)).map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client disconnected"))
+        let len = chunk.len() as u64;
+        if self.tx.blocking_send(Ok(chunk)).is_err() {
+            self.disconnected = true;
+            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client disconnected"));
+        }
+        self.sent += len;
+        Ok(())
     }
 }
 
@@ -400,7 +501,7 @@ fn error_response(message: &str) -> Vec<u8> {
     out
 }
 
-fn fetch_response(packs: &PackSet, fetch: &Fetch, planning: &mut Planning, out: &mut impl Write) -> Result<(), Error> {
+fn fetch_response(packs: &PackSet, fetch: &Fetch, planning: &mut Planning, out: &mut ChannelWriter) -> Result<(), Error> {
     // TODO: once pools are shared between forks, wants must be checked for
     // reachability from this repository's refs, not mere existence.
     if let Some(missing) = fetch.wants.iter().find(|oid| !packs.contains(oid)) {
@@ -417,12 +518,12 @@ fn fetch_response(packs: &PackSet, fetch: &Fetch, planning: &mut Planning, out: 
         return out.write_all(&head).map_err(io_error);
     }
 
-    let plan = match walk::plan_shallow(packs, &fetch.wants, &fetch.shallow) {
+    let plan = match planning.shallow(packs, fetch) {
         Ok(plan) => plan,
         Err(Error::Request(message)) => return out.write_all(&error_response(&message)).map_err(io_error),
         Err(e) => {
             // Nothing has been sent yet, so this can still be a clean protocol error.
-            let _ = out.write_all(&error_response("internal error"));
+            out.hold(&error_response("internal error"));
             return Err(e);
         }
     };
@@ -452,9 +553,7 @@ fn fetch_response(packs: &PackSet, fetch: &Fetch, planning: &mut Planning, out: 
 
     if let Err(e) = send_pack(packs, fetch, &common, &plan, planning, out) {
         // The stream is already inside the packfile section: report on the error band.
-        let mut tail = Vec::new();
-        pktline::write_sideband(&mut tail, 3, b"internal error while building the pack\n");
-        let _ = out.write_all(&tail);
+        out.hold(&error_band());
         return Err(e);
     }
     out.write_all(b"0000").map_err(io_error)
@@ -618,25 +717,15 @@ pub(crate) async fn handle_v0(app: &App, repo: RepoState, body: Bytes) -> Result
     let repo_name = repo.name.clone();
     let (fetch, packs) = load_sparse(app, &repo, packs, fetch).await?.map_err(|_| HttpError::bad_request("the sparse filter does not name a file of patterns"))?;
     // Only the round that ends with `done` sends a pack; a shallow one walks history first.
-    let slot = if fetch.done || fetch.shallow.deepens() { Some(plan_slot(app).await?) } else { None };
+    let slot = if fetch.done || fetch.shallow.deepens() { Some(plan_slot(app, &repo_name).await?) } else { None };
     let (tx, rx) = mpsc::channel(4);
     let metrics = app.metrics.clone();
-    let mut planning = Planning { slot, tx: tx.clone() };
+    let mut planning = Planning::new(slot, tx.clone());
     tokio::task::spawn_blocking(move || {
-        let mut out = ChannelWriter { tx, buf: Vec::with_capacity(CHANNEL_CHUNK), sent: 0 };
+        let mut out = ChannelWriter::new(tx);
         let started = std::time::Instant::now();
         let result = respond_v0(&packs, &fetch, ack, sideband, negotiating, &mut planning, &mut out).and_then(|()| out.flush().map_err(io_error));
-        let outcome = match &result {
-            Ok(()) => "sent",
-            Err(Error::Io(_)) => "aborted",
-            Err(_) => "error",
-        };
-        metrics.fetch(outcome, out.sent, started.elapsed());
-        match result {
-            Ok(()) => {}
-            Err(Error::Io(reason)) => tracing::debug!(repo = repo_name, "fetch aborted: {reason}"),
-            Err(e) => tracing::error!(repo = repo_name, "fetch failed: {e}"),
-        }
+        finish_fetch(&metrics, &repo_name, result, &mut out, &planning, started);
     });
     Ok(Body::from_stream(ReceiverStream::new(rx)))
 }
@@ -648,12 +737,12 @@ fn respond_v0(
     sideband: bool,
     negotiating: bool,
     planning: &mut Planning,
-    out: &mut impl Write,
+    out: &mut ChannelWriter,
 ) -> Result<(), Error> {
     if let Some(missing) = fetch.wants.iter().find(|oid| !packs.contains(oid)) {
         return out.write_all(&error_response(&format!("not our ref {missing}"))).map_err(io_error);
     }
-    let plan = match walk::plan_shallow(packs, &fetch.wants, &fetch.shallow) {
+    let plan = match planning.shallow(packs, fetch) {
         Ok(plan) => plan,
         Err(Error::Request(message)) => return out.write_all(&error_response(&message)).map_err(io_error),
         Err(e) => return Err(e),
@@ -703,9 +792,7 @@ fn respond_v0(
         return write_pack(packs, fetch, &common, &plan, planning, false, out);
     }
     if let Err(e) = send_pack(packs, fetch, &common, &plan, planning, out) {
-        let mut tail = Vec::new();
-        pktline::write_sideband(&mut tail, 3, b"internal error while building the pack\n");
-        let _ = out.write_all(&tail);
+        out.hold(&error_band());
         return Err(e);
     }
     out.write_all(b"0000").map_err(io_error)
@@ -719,8 +806,43 @@ mod tests {
     use axum::http::StatusCode;
     use strata_store::{CacheConfig, MemoryMetaStore, PackStore};
 
-    use super::plan_slot;
+    use strata_git::Error;
+
+    use std::io::Write;
+
+    use super::{client_left, fetch_outcome, plan_slot, ChannelWriter};
     use crate::{App, Options};
+
+    #[test]
+    fn a_writer_counts_what_it_handed_over_and_holds_back_last_words() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut out = ChannelWriter::new(tx);
+        out.write_all(b"0008ACK\n").unwrap();
+        out.hold(b"0009last\n");
+        assert!(rx.try_recv().is_err(), "nothing goes out before a flush");
+        out.flush().unwrap();
+        assert_eq!(&rx.try_recv().unwrap().unwrap()[..], b"0008ACK\n0009last\n");
+        assert_eq!((out.sent, out.disconnected), (17, false));
+
+        drop(rx);
+        out.write_all(b"0008NAK\n").unwrap();
+        assert!(out.flush().is_err());
+        assert_eq!((out.sent, out.disconnected), (17, true), "bytes nobody took are not counted");
+    }
+
+    #[test]
+    fn a_fetch_is_put_down_to_its_client_only_when_the_client_is_what_failed() {
+        assert!(client_left(&Err(Error::Stopped), false));
+        assert!(client_left(&Err(Error::Io("client disconnected".into())), true));
+        // A read from object storage failed: ours, whatever the client did meanwhile.
+        assert!(!client_left(&Err(Error::Io("reading packs/p.pack: not found".into())), false));
+        assert!(!client_left(&Err(Error::Corrupt("bad delta".into())), true));
+        assert!(!client_left(&Ok(()), true));
+
+        assert_eq!(fetch_outcome(&Ok(()), false), "sent");
+        assert_eq!(fetch_outcome(&Err(Error::Stopped), true), "aborted");
+        assert_eq!(fetch_outcome(&Err(Error::Io("reading packs/p.pack: not found".into())), false), "error");
+    }
 
     #[tokio::test]
     async fn a_fetch_waits_for_a_slot_and_is_refused_when_none_frees_up() {
@@ -728,14 +850,14 @@ mod tests {
         let options = Options { max_fetch_plans: 1, fetch_queue: Duration::from_millis(100), ..Options::default() };
         let app = Arc::new(App::new(Arc::new(MemoryMetaStore::default()), packs, options));
 
-        let first = plan_slot(&app).await.ok().expect("a slot is free");
-        let refused = plan_slot(&app).await.expect_err("the only slot is taken");
+        let first = plan_slot(&app, "team/repo").await.ok().expect("a slot is free");
+        let refused = plan_slot(&app, "team/repo").await.expect_err("the only slot is taken");
         assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
 
         // A slot given back in time is taken by the fetch waiting for it.
         let waiting = tokio::spawn({
             let app = app.clone();
-            async move { plan_slot(&app).await.is_ok() }
+            async move { plan_slot(&app, "team/repo").await.is_ok() }
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
         drop(first);

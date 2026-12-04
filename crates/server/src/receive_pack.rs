@@ -277,7 +277,7 @@ async fn hold_back(app: &App, scope: &RefScope, repo: &mut RepoState) -> Result<
     let deadline = started + MAX_HOLD;
     let mut pause = Duration::from_millis(5);
     while limit > 0 && repo.packs.len() >= limit && tokio::time::Instant::now() < deadline {
-        app.request_compaction(&repo.name);
+        app.request_compaction_soon(&repo.name);
         tokio::time::sleep(pause).await;
         pause = (pause * 2).min(Duration::from_millis(100));
         *repo = app.meta.get_repo(&repo.name, scope).await?.ok_or(MetaError::NotFound)?;

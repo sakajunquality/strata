@@ -342,7 +342,8 @@ scrape_configs:
 | | |
 |---|---|
 | `strata_http_requests_total{handler,status}`, `strata_http_request_duration_seconds{handler}`, `strata_http_requests_in_flight` | Requests by what they asked for: `info-refs`, `upload-pack`, `receive-pack`, `content`, `merge`, `import`, `events`, `repos`, `compact`. Timed until the answer starts. |
-| `strata_fetches_total{result}`, `strata_fetch_bytes_total`, `strata_fetch_duration_seconds` | Fetch responses to their end, at the pace the client reads: `sent`, `aborted` (the client left), `error`, or `busy` (refused: no slot to plan it in freed up in time). |
+| `strata_fetches_total{result}`, `strata_fetch_bytes_total`, `strata_fetch_duration_seconds` | Fetch responses to their end, at the pace the client reads: `sent`, `aborted` (the client left), `error` (a failure on the server's side, such as a pack that could not be read, even if the client left about then too; logged as an error), or `busy` (refused: no slot to plan it in freed up in time). |
+| `strata_fetch_queue_seconds`, `strata_fetch_plan_seconds` | Where a slow fetch spent its time: waiting for a slot to be planned in (`--max-fetch-plans`), and working out what to send. A wait of a second or more, and a plan of ten seconds or more, are also logged. |
 | `strata_ssh_commands_total{service,result}`, `strata_ssh_command_duration_seconds{service}` | Commands over SSH (`upload-pack`, `receive-pack`, `other`): `ok`, `refused` or `aborted` (the client left). Their fetches and pushes are counted in the rows around this one too. |
 | `strata_lfs_objects_total{op}`, `strata_lfs_bytes_total{op}` | Large files sent out (`download`) and taken in (`upload`). |
 | `strata_pushes_total{result}`, `strata_push_bytes_total`, `strata_push_wait_seconds` | Pushes `accepted` or `rejected`, the pack data they brought, and how long they were held back for compaction (`--wait-at`). |
