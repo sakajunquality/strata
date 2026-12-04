@@ -343,12 +343,18 @@ impl Planning {
         Planning { slot, tx, planned: None }
     }
 
-    /// Times a part of planning that cannot be stopped, the shallow walk.
-    fn time<T>(&mut self, plan: impl FnOnce() -> T) -> T {
+    /// Works out a shallow fetch's boundary, timed with the rest of the plan
+    /// (it cannot be stopped part way). A fetch that does not deepen has
+    /// nothing to walk, and nothing is timed for it: a round of negotiation
+    /// plans nothing.
+    fn shallow(&mut self, packs: &PackSet, fetch: &Fetch) -> Result<ShallowPlan, Error> {
+        if !fetch.shallow.deepens() {
+            return walk::plan_shallow(packs, &fetch.wants, &fetch.shallow);
+        }
         let started = Instant::now();
-        let result = plan();
+        let plan = walk::plan_shallow(packs, &fetch.wants, &fetch.shallow);
         self.add(started.elapsed());
-        result
+        plan
     }
 
     fn add(&mut self, took: Duration) {
@@ -512,7 +518,7 @@ fn fetch_response(packs: &PackSet, fetch: &Fetch, planning: &mut Planning, out: 
         return out.write_all(&head).map_err(io_error);
     }
 
-    let plan = match planning.time(|| walk::plan_shallow(packs, &fetch.wants, &fetch.shallow)) {
+    let plan = match planning.shallow(packs, fetch) {
         Ok(plan) => plan,
         Err(Error::Request(message)) => return out.write_all(&error_response(&message)).map_err(io_error),
         Err(e) => {
@@ -736,7 +742,7 @@ fn respond_v0(
     if let Some(missing) = fetch.wants.iter().find(|oid| !packs.contains(oid)) {
         return out.write_all(&error_response(&format!("not our ref {missing}"))).map_err(io_error);
     }
-    let plan = match planning.time(|| walk::plan_shallow(packs, &fetch.wants, &fetch.shallow)) {
+    let plan = match planning.shallow(packs, fetch) {
         Ok(plan) => plan,
         Err(Error::Request(message)) => return out.write_all(&error_response(&message)).map_err(io_error),
         Err(e) => return Err(e),

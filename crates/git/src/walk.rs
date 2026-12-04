@@ -14,7 +14,7 @@ use crate::sparse::Patterns;
 use crate::{Error, ObjectKind, ObjectSource, Oid, OidMap, OidSet, PackFile, PackSet, Result};
 
 /// Asked now and then while a long walk runs, from any of its threads. Once
-/// it answers true the walk gives up with [`Error::Io`]: whoever wanted the
+/// it answers true the walk gives up with [`Error::Stopped`]: whoever wanted the
 /// result has gone.
 pub type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
 
