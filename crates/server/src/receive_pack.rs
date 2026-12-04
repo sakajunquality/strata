@@ -268,8 +268,6 @@ pub(crate) async fn handle(app: &App, granted: &Granted, body: Body) -> Result<V
 /// The longest a push waits for compaction. After that it goes on anyway:
 /// slow is better than refused.
 const MAX_HOLD: Duration = Duration::from_secs(10);
-/// How often a held push asks for compaction again.
-const ASK_AGAIN: Duration = Duration::from_secs(1);
 
 /// Waits while the pool has more packs than requests should have to go
 /// through, see [`crate::Options::wait_at`]. Leaves `repo` as it is then.
@@ -278,15 +276,8 @@ async fn hold_back(app: &App, scope: &RefScope, repo: &mut RepoState) -> Result<
     let started = tokio::time::Instant::now();
     let deadline = started + MAX_HOLD;
     let mut pause = Duration::from_millis(5);
-    let mut asked: Option<tokio::time::Instant> = None;
     while limit > 0 && repo.packs.len() >= limit && tokio::time::Instant::now() < deadline {
-        // Asked again now and then, should the compaction under way end with
-        // packs still to merge; not at every look, each of which would cost
-        // the metadata store a lease attempt while another node compacts.
-        if asked.is_none_or(|at| at.elapsed() >= ASK_AGAIN) {
-            app.request_compaction(&repo.name);
-            asked = Some(tokio::time::Instant::now());
-        }
+        app.request_compaction_soon(&repo.name);
         tokio::time::sleep(pause).await;
         pause = (pause * 2).min(Duration::from_millis(100));
         *repo = app.meta.get_repo(&repo.name, scope).await?.ok_or(MetaError::NotFound)?;

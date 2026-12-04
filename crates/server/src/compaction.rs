@@ -23,6 +23,8 @@ use crate::App;
 const COMPACTION_LEASE_SECS: i64 = 120;
 const LEASE_RENEWAL: Duration = Duration::from_secs(30);
 const SWEEP_LEASE_SECS: i64 = 600;
+/// How often held pushes ask again for a repository's compaction.
+const ASK_AGAIN: Duration = Duration::from_secs(1);
 /// Times a pruning compaction re-checks refs that keep moving before giving up.
 const COMMIT_ATTEMPTS: usize = 5;
 
@@ -34,6 +36,9 @@ const COMMIT_ATTEMPTS: usize = 5;
 #[derive(Default)]
 pub(crate) struct Queue {
     pending: Mutex<HashSet<String>>,
+    /// When held pushes last asked for each repository, see
+    /// [`App::request_compaction_soon`].
+    asked: Mutex<HashMap<String, std::time::Instant>>,
     wake: Notify,
     /// Set once the node is stopping: no maintenance is started or renewed.
     stopping: AtomicBool,
@@ -100,6 +105,25 @@ impl App {
     pub(crate) fn request_compaction(&self, repo: &str) {
         self.compactions.pending.lock().unwrap().insert(repo.to_string());
         self.compactions.wake.notify_one();
+    }
+
+    /// Asks for compaction for pushes held back until it catches up, which
+    /// keep asking while they wait, should the compaction under way end with
+    /// packs still to merge. Each ask costs a lease attempt while another
+    /// node compacts, so it is passed on once a second per repository, however
+    /// many pushes wait.
+    pub(crate) fn request_compaction_soon(&self, repo: &str) {
+        let now = std::time::Instant::now();
+        {
+            let mut asked = self.compactions.asked.lock().unwrap();
+            if asked.get(repo).is_some_and(|at| now.duration_since(*at) < ASK_AGAIN) {
+                return;
+            }
+            // Old entries go with the next ask, so the map stays small.
+            asked.retain(|_, at| now.duration_since(*at) < ASK_AGAIN);
+            asked.insert(repo.to_string(), now);
+        }
+        self.request_compaction(repo);
     }
 }
 
@@ -431,6 +455,25 @@ mod tests {
     use strata_store::{CacheConfig, MemoryMetaStore, MetaStore, PackStore};
 
     use crate::{App, Options};
+
+    #[tokio::test]
+    async fn held_pushes_ask_for_a_repository_once_a_second_however_many_they_are() {
+        let packs = PackStore::new(Arc::new(object_store::memory::InMemory::new()), CacheConfig::default());
+        let app = App::new(Arc::new(MemoryMetaStore::default()), packs, Options::default());
+        let taken = |app: &App| app.compactions.pending.lock().unwrap().drain().collect::<Vec<_>>();
+
+        app.request_compaction_soon("team/a");
+        assert_eq!(taken(&app), ["team/a"]);
+        // Another push held on the same repository, within the second.
+        app.request_compaction_soon("team/a");
+        assert!(taken(&app).is_empty());
+        // Another repository is asked for all the same.
+        app.request_compaction_soon("team/b");
+        assert_eq!(taken(&app), ["team/b"]);
+        // And a push that adds a pack asks as it always did.
+        app.request_compaction("team/a");
+        assert_eq!(taken(&app), ["team/a"]);
+    }
 
     #[tokio::test]
     async fn a_stopping_node_lets_go_of_its_leases_and_takes_no_more() {
