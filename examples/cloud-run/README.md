@@ -21,7 +21,7 @@ This repository gives the experiment three things:
   arguments, so the options a deployment has to choose can all be given
   that way: `STRATA_META`, `STRATA_OBJECT_STORE`, `STRATA_DATA_DIR`,
   `STRATA_SCRATCH_DIR`, `STRATA_LISTEN`, `STRATA_PUBLIC_URL`, the three
-  `STRATA_*_CACHE_MB`, and the hooks and secrets as before.
+  `STRATA_*_CACHE_MB`, `STRATA_ROLE`, and the hooks and secrets as before.
 - **An image of the hub** (`examples/hub/Dockerfile`). With `HUB_DB_REPLICA`
   set it runs under [Litestream](https://litestream.io), which fetches the
   SQLite file from the bucket when an instance starts and copies every

@@ -33,6 +33,9 @@ const COMMIT_ATTEMPTS: usize = 5;
 const FEED_POLL: Duration = Duration::from_secs(2);
 /// Events read from the feed at a time.
 const FEED_PAGE: usize = 1000;
+/// When a maintenance node weighs again a repository it could not weigh, or
+/// could not compact because another node held the lease.
+const WEIGH_AGAIN: Duration = Duration::from_secs(30);
 
 /// Repositories waiting to be compacted. A repository pushed to many times
 /// while it waits is still compacted once.
@@ -56,6 +59,9 @@ pub(crate) struct Queue {
     /// from itself: an asked-for compaction could otherwise run beside one
     /// of the queue's, and let go of the lease the other still counts on.
     running: Mutex<HashSet<String>>,
+    /// Repositories a maintenance node did not compact because another node
+    /// held the lease, to be weighed again (see [`crate::Role::Maintain`]).
+    contended: Mutex<HashSet<String>>,
     /// Held for reading while a lease is being taken; the stop waits for
     /// those under way, so that none is taken after it let go of the rest.
     taking: tokio::sync::RwLock<()>,
@@ -188,6 +194,9 @@ async fn compact_once(app: &App, name: &str, full: bool) -> anyhow::Result<Optio
     if !app.take_lease(&lease, COMPACTION_LEASE_SECS).await? {
         if !app.stopping() {
             tracing::info!(repo = name, "not compacting: another node holds the repository's compaction lease");
+            if app.options.role == crate::Role::Maintain {
+                app.compactions.contended.lock().unwrap().insert(name.to_string());
+            }
         }
         return Ok(None);
     }
@@ -409,12 +418,17 @@ pub async fn requeue_crowded(app: &App) -> anyhow::Result<usize> {
 }
 
 /// Whether a repository is due a compaction: it has `--compact-at` packs or
-/// more, or history enough that bitmaps are wanted and none of its packs has
-/// them (see [`crate::Options::bitmaps_from`]). What a push weighs before it
-/// asks, for a node that was not the one to take it.
+/// more (or `--wait-at`, if fewer: pushes are held back), or history enough
+/// that bitmaps are wanted and none of its packs has them (see
+/// [`crate::Options::bitmaps_from`]). What a push weighs before it asks, for
+/// a node that was not the one to take it.
 pub async fn wants_compaction(app: &App, name: &str) -> anyhow::Result<bool> {
     let Some(repo) = app.meta.get_repo(name, &RefScope::none()).await? else { return Ok(false) };
-    if repo.packs.len() >= app.options.compact_at {
+    let due_at = match app.options.wait_at {
+        0 => app.options.compact_at,
+        wait_at => wait_at.min(app.options.compact_at),
+    };
+    if repo.packs.len() >= due_at {
         return Ok(true);
     }
     if app.options.bitmaps_from == 0 || repo.packs.is_empty() {
@@ -425,25 +439,66 @@ pub async fn wants_compaction(app: &App, name: &str) -> anyhow::Result<bool> {
     Ok(files.iter().all(|file| file.bitmaps().is_none()) && app.options.wants_bitmaps(objects))
 }
 
-/// Queues the repositories that events after `cursor` name and that are due
-/// a compaction, and moves `cursor` past those events. Returns how many were
-/// queued.
-async fn follow_feed(app: &App, cursor: &mut Option<String>) -> anyhow::Result<usize> {
-    let mut queued = 0;
-    loop {
-        let events = app.meta.list_events(cursor.as_deref(), FEED_PAGE).await?;
-        let Some(last) = events.last() else { return Ok(queued) };
-        let repos: HashSet<&str> = events.iter().map(|event| event.repo.as_str()).collect();
-        for repo in repos {
-            if wants_compaction(app, repo).await? {
-                app.request_compaction(repo);
-                queued += 1;
+/// What a maintenance node keeps to find the repositories to compact: where
+/// it is in the event feed, and the repositories to weigh again later.
+struct Follower {
+    cursor: Option<String>,
+    later: HashMap<String, std::time::Instant>,
+}
+
+impl Follower {
+    /// Starts at the end of the feed and weighs every repository: what is due
+    /// from before is queued, and a push in between is seen twice rather than
+    /// not at all.
+    async fn start(app: &App) -> anyhow::Result<Self> {
+        let mut follower = Follower { cursor: feed_end(app).await?, later: HashMap::new() };
+        for name in app.meta.list_repos().await? {
+            if app.stopping() {
+                break;
+            }
+            follower.weigh(app, &name).await;
+        }
+        Ok(follower)
+    }
+
+    /// Queues the repository if it is due a compaction. One that cannot be
+    /// weighed now is weighed again later, without holding up the others.
+    async fn weigh(&mut self, app: &App, repo: &str) {
+        match wants_compaction(app, repo).await {
+            Ok(true) => app.request_compaction(repo),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(repo, "weighing a compaction failed, trying again later: {e:#}");
+                self.later.insert(repo.to_string(), std::time::Instant::now() + WEIGH_AGAIN);
             }
         }
-        // Moved only once every repository was weighed: a failure reads the page again.
-        *cursor = Some(last.cursor.clone());
-        if events.len() < FEED_PAGE {
-            return Ok(queued);
+    }
+
+    /// Weighs again what is due for it, then the repositories that events
+    /// after the cursor name, moving the cursor past them.
+    async fn poll(&mut self, app: &App) -> anyhow::Result<()> {
+        let now = std::time::Instant::now();
+        // Not compacted because another node held the lease: its compaction
+        // may have taken in less than this node was asked for.
+        for repo in app.compactions.contended.lock().unwrap().drain() {
+            self.later.entry(repo).or_insert(now + WEIGH_AGAIN);
+        }
+        let due: Vec<String> = self.later.iter().filter(|(_, at)| **at <= now).map(|(repo, _)| repo.clone()).collect();
+        for repo in due {
+            self.later.remove(&repo);
+            self.weigh(app, &repo).await;
+        }
+        loop {
+            let events = app.meta.list_events(self.cursor.as_deref(), FEED_PAGE).await?;
+            let Some(last) = events.last() else { return Ok(()) };
+            let repos: HashSet<&str> = events.iter().map(|event| event.repo.as_str()).collect();
+            for repo in repos {
+                self.weigh(app, repo).await;
+            }
+            self.cursor = Some(last.cursor.clone());
+            if events.len() < FEED_PAGE {
+                return Ok(());
+            }
         }
     }
 }
@@ -471,26 +526,25 @@ pub fn spawn_background(app: Arc<App>, sweep_every: Duration) {
     match app.options.role {
         crate::Role::Serve => return,
         crate::Role::Maintain => {
-            let follower = app.clone();
+            let app = app.clone();
             tokio::spawn(async move {
-                // From the end: what is due from before is queued by the sweep (see requeue_crowded).
-                let mut cursor = loop {
-                    match feed_end(&follower).await {
-                        Ok(cursor) => break cursor,
-                        Err(e) => tracing::error!("finding the end of the event feed failed: {e:#}"),
+                let mut follower = loop {
+                    match Follower::start(&app).await {
+                        Ok(follower) => break follower,
+                        Err(e) => tracing::error!("finding the repositories to compact failed: {e:#}"),
                     }
                     tokio::time::sleep(FEED_POLL).await;
-                    if follower.stopping() {
+                    if app.stopping() {
                         return;
                     }
                 };
                 loop {
                     tokio::time::sleep(FEED_POLL).await;
-                    if follower.stopping() {
+                    if app.stopping() {
                         return;
                     }
-                    if let Err(e) = follow_feed(&follower, &mut cursor).await {
-                        tracing::error!("looking for repositories to compact in the event feed failed: {e:#}");
+                    if let Err(e) = follower.poll(&app).await {
+                        tracing::error!("reading the event feed failed: {e:#}");
                     }
                 }
             });
@@ -585,6 +639,19 @@ mod tests {
         app.request_compaction_soon("team/b");
         assert_eq!(app.compactions_pending(), 0);
         assert!(app.compactions.asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_maintenance_node_remembers_what_another_node_was_compacting() {
+        let meta = Arc::new(MemoryMetaStore::default());
+        let packs = PackStore::new(Arc::new(object_store::memory::InMemory::new()), CacheConfig::default());
+        let options = Options { role: crate::Role::Maintain, ..Options::default() };
+        let app = App::new(meta.clone(), packs, options);
+        meta.create_repo("team/a").await.unwrap();
+
+        assert!(meta.try_lease("compact/team/a", "another node", 600).await.unwrap());
+        assert!(super::compact(&app, "team/a", false).await.unwrap().is_none());
+        assert_eq!(app.compactions.contended.lock().unwrap().iter().collect::<Vec<_>>(), ["team/a"]);
     }
 
     #[tokio::test]

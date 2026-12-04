@@ -67,7 +67,8 @@ Every push adds a pack, and every request costs as much as the repository
 has packs. Pushes that come faster than compaction merges their packs would
 pile them up without end, each making the next one slower, so a push that
 finds 64 packs or more (`--wait-at`) asks for a compaction and waits for it,
-up to ten seconds, before it goes on. Under a steady stream of pushes that
+up to ten seconds, before it goes on (on a node that only serves, it waits
+for the maintenance node's). Under a steady stream of pushes that
 keeps the pack count, and with it the time a push takes, level.
 
 A compaction holds a lease on its repository, so that two nodes do not do the
@@ -76,7 +77,8 @@ to stop lets go of its leases at once and starts nothing new; one that dies
 without a word holds up compaction of its repositories for two minutes at
 most. The repositories waiting are kept in the memory of the node that took
 their pushes, so the node that sweeps (every minute) queues again every
-repository with `--compact-at` packs or more.
+repository with `--compact-at` packs or more. Nodes that only serve keep no
+such queue; see `--role` below.
 
 Compaction can be kept off the nodes that answer requests (`--role`, below):
 a full merge of a large repository takes minutes and memory in proportion to
@@ -152,7 +154,9 @@ off the nodes that answer requests, start those with `--role serve` and run
 at least one more with `--role maintain`, sent no traffic. A serving node
 then queues nothing; a maintenance node reads the event feed every two
 seconds and compacts each repository pushed to (or merged into, or imported
-into) that is due it, as the node that took the push would have. Pushes held
+into) that is due it, as the node that took the push would have. When it
+starts, it weighs every repository once. A repository it could not weigh, or
+whose lease another node held, it weighs again 30 seconds later. Pushes held
 back for compaction (`--wait-at`) wait for the maintenance node. With no
 maintenance node running, nothing is compacted or swept. A forced merge
 (`POST /api/repos/<name>/compact`) runs on whichever node takes the request.

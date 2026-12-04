@@ -197,6 +197,8 @@ pub struct MemoryMetaStore {
     leases: Mutex<HashMap<String, (String, i64)>>,
     /// Numbered from 1 in the order committed.
     events: Mutex<Vec<(u64, Event)>>,
+    /// The number given to the last event, whether or not it is still kept.
+    last_event: std::sync::atomic::AtomicU64,
 }
 
 #[async_trait]
@@ -265,7 +267,9 @@ impl MetaStore for MemoryMetaStore {
         }
         if let Some(payload) = txn.event {
             let mut events = self.events.lock().unwrap();
-            let id = events.last().map_or(1, |(id, _)| id + 1);
+            // Never reused, not even once the feed was trimmed to nothing:
+            // a reader's cursor would skip what follows.
+            let id = self.last_event.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             events.push((id, Event { cursor: id.to_string(), repo: name.to_string(), created_at: now, payload }));
         }
         Ok(())
@@ -330,6 +334,19 @@ mod tests {
     #[tokio::test]
     async fn conforms() {
         crate::conformance::check(Arc::new(MemoryMetaStore::default())).await;
+    }
+
+    #[tokio::test]
+    async fn a_cursor_still_reads_on_once_the_feed_was_trimmed_to_nothing() {
+        let store = MemoryMetaStore::default();
+        store.create_repo("a").await.unwrap();
+        let event = |payload: &str| Txn { event: Some(payload.to_string()), ..Txn::default() };
+        store.commit("a", event("first")).await.unwrap();
+        let cursor = store.list_events(None, 10).await.unwrap()[0].cursor.clone();
+        store.purge_events(i64::MAX).await.unwrap();
+        store.commit("a", event("second")).await.unwrap();
+        let after = store.list_events(Some(&cursor), 10).await.unwrap();
+        assert_eq!(after.iter().map(|e| e.payload.as_str()).collect::<Vec<_>>(), ["second"]);
     }
 
     #[test]
