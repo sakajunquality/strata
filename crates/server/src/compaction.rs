@@ -512,9 +512,11 @@ impl Follower {
         for repo in std::mem::take(&mut *app.compactions.again.lock().unwrap()) {
             self.later.entry(repo).or_insert(now + WEIGH_AGAIN);
         }
-        let due: Vec<String> =
-            self.later.iter().filter(|(_, at)| **at <= now).map(|(repo, _)| repo.clone()).take(WEIGH_BATCH).collect();
-        for repo in due {
+        // Longest due first: repositories failing over and over do not keep the rest waiting.
+        let mut due: Vec<(std::time::Instant, String)> =
+            self.later.iter().filter(|(_, at)| **at <= now).map(|(repo, at)| (*at, repo.clone())).collect();
+        due.sort_unstable();
+        for (_, repo) in due.into_iter().take(WEIGH_BATCH) {
             self.weigh(app, &repo, failures).await;
         }
         loop {
