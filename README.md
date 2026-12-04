@@ -154,10 +154,14 @@ off the nodes that answer requests, start those with `--role serve` and run
 at least one more with `--role maintain`, sent no traffic. A serving node
 then queues nothing; a maintenance node reads the event feed every two
 seconds and compacts each repository pushed to (or merged into, or imported
-into) that is due it, as the node that took the push would have. When it
+into) that is due it: with `--compact-at` packs or more, or (counting every
+pack, where the node that took the push counts what it brought) history
+enough for bitmaps and none yet. When it
 starts, it also weighs every repository, a hundred every two seconds. A
 repository it could not weigh, or did not compact (the compaction failed, or
-another was under way), it weighs again 30 seconds later. Pushes held
+another was under way), it weighs again 30 seconds later. Events must be
+kept (`--event-retention-secs`) well beyond the two seconds between reads,
+or a push can go unseen until the next one. Pushes held
 back for compaction (`--wait-at`) wait for the maintenance node. With no
 maintenance node running, nothing is compacted or swept. A forced merge
 (`POST /api/repos/<name>/compact`) runs on whichever node takes the request.

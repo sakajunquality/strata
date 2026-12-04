@@ -33,6 +33,9 @@ const COMMIT_ATTEMPTS: usize = 5;
 const FEED_POLL: Duration = Duration::from_secs(2);
 /// Events read from the feed at a time.
 const FEED_PAGE: usize = 1000;
+/// Pages of the feed read at most between two batches of repositories to
+/// weigh: a feed that never runs dry does not keep them waiting.
+const FEED_PAGES: usize = 10;
 /// When a maintenance node weighs again a repository it could not weigh, or
 /// was asked to compact and did not (see `Queue::again`).
 const WEIGH_AGAIN: Duration = Duration::from_secs(30);
@@ -421,6 +424,9 @@ pub async fn sweep_orphans(app: &App) -> anyhow::Result<usize> {
 /// node that took the push: what a node that stopped had queued would wait
 /// for the next push otherwise. Returns how many were asked for.
 pub async fn requeue_crowded(app: &App) -> anyhow::Result<usize> {
+    if !app.options.role.maintains() {
+        return Ok(0);
+    }
     let mut queued = 0;
     for name in app.meta.list_repos().await? {
         let Some(repo) = app.meta.get_repo(&name, &RefScope::none()).await? else { continue };
@@ -519,18 +525,19 @@ impl Follower {
         for (_, repo) in due.into_iter().take(WEIGH_BATCH) {
             self.weigh(app, &repo, failures).await;
         }
-        loop {
+        for _ in 0..FEED_PAGES {
             let events = app.meta.list_events(self.cursor.as_deref(), FEED_PAGE).await?;
-            let Some(last) = events.last() else { return Ok(()) };
+            let Some(last) = events.last() else { break };
             let repos: HashSet<&str> = events.iter().map(|event| event.repo.as_str()).collect();
             for repo in repos {
                 self.weigh(app, repo, failures).await;
             }
             self.cursor = Some(last.cursor.clone());
             if events.len() < FEED_PAGE || app.stopping() {
-                return Ok(());
+                break;
             }
         }
+        Ok(())
     }
 }
 
@@ -539,9 +546,12 @@ async fn feed_end(app: &App) -> anyhow::Result<Option<String>> {
     let mut cursor = None;
     loop {
         let events = app.meta.list_events(cursor.as_deref(), FEED_PAGE).await?;
-        match events.last() {
-            Some(last) if !app.stopping() => cursor = Some(last.cursor.clone()),
-            _ => return Ok(cursor),
+        if let Some(last) = events.last() {
+            cursor = Some(last.cursor.clone());
+        }
+        // A page short of full is the end, for now: events still coming are read by the follower.
+        if events.len() < FEED_PAGE || app.stopping() {
+            return Ok(cursor);
         }
     }
 }
