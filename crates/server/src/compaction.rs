@@ -25,6 +25,8 @@ const LEASE_RENEWAL: Duration = Duration::from_secs(30);
 const SWEEP_LEASE_SECS: i64 = 600;
 /// How often held pushes ask again for a repository's compaction.
 const ASK_AGAIN: Duration = Duration::from_secs(1);
+/// Asks remembered before the ones over a second old are forgotten.
+const ASKED_KEPT: usize = 64;
 /// Times a pruning compaction re-checks refs that keep moving before giving up.
 const COMMIT_ATTEMPTS: usize = 5;
 
@@ -113,16 +115,18 @@ impl App {
     /// node compacts, so it is passed on once a second per repository, however
     /// many pushes wait.
     pub(crate) fn request_compaction_soon(&self, repo: &str) {
+        // Timed and queued under the one lock, so that asks a contended lock
+        // held up cannot land closer together than that. (The queue's own
+        // lock is taken inside it, never the other way round.)
+        let mut asked = self.compactions.asked.lock().unwrap();
         let now = std::time::Instant::now();
-        {
-            let mut asked = self.compactions.asked.lock().unwrap();
-            if asked.get(repo).is_some_and(|at| now.duration_since(*at) < ASK_AGAIN) {
-                return;
-            }
-            // Old entries go with the next ask, so the map stays small.
-            asked.retain(|_, at| now.duration_since(*at) < ASK_AGAIN);
-            asked.insert(repo.to_string(), now);
+        if asked.get(repo).is_some_and(|at| now.duration_since(*at) < ASK_AGAIN) {
+            return;
         }
+        if asked.len() >= ASKED_KEPT {
+            asked.retain(|_, at| now.duration_since(*at) < ASK_AGAIN);
+        }
+        asked.insert(repo.to_string(), now);
         self.request_compaction(repo);
     }
 }
