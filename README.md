@@ -160,8 +160,9 @@ enough for bitmaps and none yet. When it
 starts, it also weighs every repository, a hundred every two seconds. A
 repository it could not weigh, or did not compact (the compaction failed, or
 another was under way), it weighs again 30 seconds later. Events must be
-kept (`--event-retention-secs`) well beyond the two seconds between reads,
-or a push can go unseen until the next one. Pushes held
+kept (`--event-retention-secs`, a week by default) longer than the
+maintenance node can fall behind the feed, or a push can go unseen until the
+next one. Pushes held
 back for compaction (`--wait-at`) wait for the maintenance node. With no
 maintenance node running, nothing is compacted or swept. A forced merge
 (`POST /api/repos/<name>/compact`) runs on whichever node takes the request.

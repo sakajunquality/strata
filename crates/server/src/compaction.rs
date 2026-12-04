@@ -541,19 +541,22 @@ impl Follower {
     }
 }
 
-/// Where the event feed ends now.
+/// Where the event feed ends now, or nearly: the follower reads on from
+/// wherever this stops, so a feed that never runs dry only means some events
+/// from before the start are weighed too.
 async fn feed_end(app: &App) -> anyhow::Result<Option<String>> {
     let mut cursor = None;
-    loop {
+    for _ in 0..100 {
         let events = app.meta.list_events(cursor.as_deref(), FEED_PAGE).await?;
         if let Some(last) = events.last() {
             cursor = Some(last.cursor.clone());
         }
         // A page short of full is the end, for now: events still coming are read by the follower.
         if events.len() < FEED_PAGE || app.stopping() {
-            return Ok(cursor);
+            break;
         }
     }
+    Ok(cursor)
 }
 
 /// Starts the maintenance loops: compaction of repositories that pushes have
