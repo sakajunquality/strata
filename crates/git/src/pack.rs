@@ -376,27 +376,21 @@ impl<W: Write> PackWriter<W> {
     /// The caller must make sure the receiver can resolve the delta: `base`
     /// has to be available to it, and must not itself depend on `oid`.
     pub fn add_new_delta(&mut self, packs: &PackSet, oid: &Oid, base: &Oid) -> Result<bool> {
-        let Some(base_object) = packs.get(base)? else { return Ok(false) };
-        let target = packs.get(oid)?.ok_or(Error::Missing(*oid))?;
-        if base_object.kind != target.kind
-            || base_object.data.is_empty()
-            || base_object.data.len() > MAX_DELTA_INPUT
-            || target.data.len() > MAX_DELTA_INPUT
-        {
-            return Ok(false);
+        match new_delta_entry(packs, oid, base)? {
+            Some(entry) => {
+                self.add_prepared(oid, &entry)?;
+                Ok(true)
+            }
+            None => Ok(false),
         }
-        let delta = delta::encode(&base_object.data, &target.data);
-        if delta.len() >= target.data.len() / 2 {
-            return Ok(false);
-        }
-        let mut entry = Vec::new();
-        write_entry_header(&mut entry, REF_DELTA, delta.len());
-        entry.extend_from_slice(base.as_bytes());
-        deflate_into(&mut entry, &delta);
+    }
+
+    /// Adds an entry made by [`new_delta_entry`], perhaps on another thread.
+    pub fn add_prepared(&mut self, oid: &Oid, entry: &[u8]) -> Result<()> {
         self.begin_entry();
-        self.put(&entry)?;
+        self.put(entry)?;
         self.end_entry(oid);
-        Ok(true)
+        Ok(())
     }
 
     fn copy(&mut self, pack: &PackFile, from: u64, to: u64) -> Result<()> {
@@ -428,6 +422,33 @@ impl<W: Write> PackWriter<W> {
             entries: self.entries.unwrap_or_default(),
         })
     }
+}
+
+/// The pack entry storing `oid` as a newly computed delta against `base`, or
+/// `None` when that is not worthwhile. Reads and computes only, so entries
+/// for many objects can be made on several threads and written in order.
+///
+/// The caller must make sure the receiver can resolve the delta, as for
+/// [`PackWriter::add_new_delta`].
+pub fn new_delta_entry(packs: &PackSet, oid: &Oid, base: &Oid) -> Result<Option<Vec<u8>>> {
+    let Some(base_object) = packs.get(base)? else { return Ok(None) };
+    let target = packs.get(oid)?.ok_or(Error::Missing(*oid))?;
+    if base_object.kind != target.kind
+        || base_object.data.is_empty()
+        || base_object.data.len() > MAX_DELTA_INPUT
+        || target.data.len() > MAX_DELTA_INPUT
+    {
+        return Ok(None);
+    }
+    let delta = delta::encode(&base_object.data, &target.data);
+    if delta.len() >= target.data.len() / 2 {
+        return Ok(None);
+    }
+    let mut entry = Vec::new();
+    write_entry_header(&mut entry, REF_DELTA, delta.len());
+    entry.extend_from_slice(base.as_bytes());
+    deflate_into(&mut entry, &delta);
+    Ok(Some(entry))
 }
 
 static NEXT_PACK_ID: AtomicU64 = AtomicU64::new(0);
