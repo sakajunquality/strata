@@ -3553,6 +3553,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "deadpool-postgres",
+ "futures",
  "gcloud-gax",
  "gcloud-googleapis",
  "gcloud-spanner",

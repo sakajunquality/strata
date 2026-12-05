@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -9,6 +10,7 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, WriteMultipart};
 use strata_git::{CommitGraph, Object, ObjectCache, ObjectKind, PackBitmaps, PackData, PackFile, PackIndex, PackSet};
 use tokio::runtime::Handle;
+use tokio::sync::OnceCell;
 use tokio_stream::StreamExt;
 
 /// Sizes of the per-node caches. Both are disposable: any node can serve any
@@ -136,8 +138,16 @@ pub struct PackStore {
     /// Packs whose index and sidecars are loaded. Holds no pack data.
     /// Weighed in KiB, so that a multi-gigabyte index still fits the weigher.
     opened: Cache<String, Arc<PackFile>>,
+    /// Packs being loaded right now. Requests that need a pack another one is
+    /// loading wait for it, rather than each downloading an index that can
+    /// run to hundreds of megabytes: what a node that just started, with
+    /// nothing loaded, would otherwise do for every request at once.
+    loading: std::sync::Mutex<HashMap<String, Arc<OnceCell<Arc<PackFile>>>>>,
     next_id: AtomicU64,
 }
+
+/// Packs of one repository loaded at a time, when none of them is loaded yet.
+const LOAD_CONCURRENCY: usize = 8;
 
 const PACK: &str = "pack";
 const INDEX: &str = "idx";
@@ -185,6 +195,7 @@ impl PackStore {
                 .max_capacity(config.index_cache_bytes >> 10)
                 .weigher(|_, pack: &Arc<PackFile>| u32::try_from((pack.memory() >> 10) + 1).unwrap_or(u32::MAX))
                 .build(),
+            loading: std::sync::Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
         }
     }
@@ -313,26 +324,50 @@ impl PackStore {
     }
 
     async fn load(&self, pool_id: &str, pack_id: &str) -> anyhow::Result<Arc<PackFile>> {
-        if let Some(pack) = self.opened.get(&cache_key(pool_id, pack_id)) {
+        let key = cache_key(pool_id, pack_id);
+        if let Some(pack) = self.opened.get(&key) {
             return Ok(pack);
         }
+        let cell = self.loading.lock().unwrap().entry(key.clone()).or_default().clone();
+        // Should the load fail, the next of those waiting tries again.
+        let loaded = cell.get_or_try_init(|| self.fetch(pool_id, pack_id)).await.cloned();
+        let mut loading = self.loading.lock().unwrap();
+        if loading.get(&key).is_some_and(|current| Arc::ptr_eq(current, &cell)) {
+            loading.remove(&key);
+        }
+        loaded
+    }
+
+    /// Downloads a pack's index and sidecars, all at once.
+    async fn fetch(&self, pool_id: &str, pack_id: &str) -> anyhow::Result<Arc<PackFile>> {
         let store = &self.blocks.store;
-        let idx = store.get(&object_path(pool_id, pack_id, INDEX)).await.context("downloading pack index")?;
-        let index = PackIndex::decode(idx.bytes().await?)?;
-        let size = store.head(&object_path(pool_id, pack_id, PACK)).await.context("locating pack")?.size;
-        let graph = self.optional(&object_path(pool_id, pack_id, GRAPH)).await?.map(CommitGraph::decode).transpose()?;
-        let bitmaps = self.optional(&object_path(pool_id, pack_id, BITMAP)).await?.map(PackBitmaps::decode).transpose()?;
+        let index = async {
+            let idx = store.get(&object_path(pool_id, pack_id, INDEX)).await.context("downloading pack index")?;
+            anyhow::Ok(idx.bytes().await?)
+        };
+        let size = async { anyhow::Ok(store.head(&object_path(pool_id, pack_id, PACK)).await.context("locating pack")?.size) };
+        let (graph_path, bitmap_path) = (object_path(pool_id, pack_id, GRAPH), object_path(pool_id, pack_id, BITMAP));
+        let (index, size, graph, bitmaps) =
+            tokio::try_join!(index, size, self.optional(&graph_path), self.optional(&bitmap_path))?;
+        // Decoding a large index takes a while: not on the async executor.
+        let (index, graph, bitmaps) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            Ok((PackIndex::decode(index)?, graph.map(CommitGraph::decode).transpose()?, bitmaps.map(PackBitmaps::decode).transpose()?))
+        })
+        .await??;
         self.remote(pool_id, pack_id, size, index, graph, bitmaps)
     }
 
     /// Opens packs by id, in the order given. Only indexes and sidecars are
-    /// loaded; pack data is read on demand.
+    /// loaded, several at a time; pack data is read on demand.
     pub async fn open_each(&self, pool_id: &str, pack_ids: &[String]) -> anyhow::Result<Vec<Arc<PackFile>>> {
-        let mut packs = Vec::with_capacity(pack_ids.len());
+        use futures::{StreamExt as _, TryStreamExt as _};
+        // Collected by a loop, not a closure: futures made in a closure over
+        // borrowed ids are not `Send` for every lifetime, which spawned tasks need.
+        let mut loads = Vec::with_capacity(pack_ids.len());
         for pack_id in pack_ids {
-            packs.push(self.load(pool_id, pack_id).await?);
+            loads.push(self.load(pool_id, pack_id));
         }
-        Ok(packs)
+        futures::stream::iter(loads).buffered(LOAD_CONCURRENCY).try_collect().await
     }
 
     /// Opens the packs listed in a pool's manifest (oldest first).
@@ -459,5 +494,92 @@ mod tests {
         // What the orphan sweep does to a pack it takes for abandoned.
         packs.delete("pool", "abc").await.unwrap();
         assert!(!packs.is_stored("pool", "abc").await.unwrap());
+    }
+
+    /// Counts whole-object downloads, and makes each take a while, so that
+    /// requests arriving together overlap.
+    #[derive(Debug)]
+    struct SlowCounting {
+        inner: InMemory,
+        gets: AtomicU64,
+    }
+
+    impl std::fmt::Display for SlowCounting {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "SlowCounting")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for SlowCounting {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(&self, location: &Path, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            if !options.head && options.range.is_none() && location.as_ref().ends_with(".idx") {
+                self.gets.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(&self, from: &Path, to: &Path, options: object_store::CopyOptions) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn requests_for_a_pack_nobody_loaded_yet_download_its_index_once() {
+        let store = Arc::new(SlowCounting { inner: InMemory::new(), gets: AtomicU64::new(0) });
+        let writer = strata_git::pack::PackWriter::recording(Vec::new(), 0).unwrap();
+        let empty = writer.finish().unwrap();
+        let index = PackIndex::new(empty.entries, empty.checksum);
+        store.put(&object_path("pool", "abc", PACK), Bytes::from(empty.out).into()).await.unwrap();
+        store.put(&object_path("pool", "abc", INDEX), index.encoded().clone().into()).await.unwrap();
+
+        let packs = Arc::new(PackStore::new(store.clone(), CacheConfig::default()));
+        let ids = vec!["abc".to_string()];
+        let mut requests = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let (packs, ids) = (packs.clone(), ids.clone());
+            requests.spawn(async move { packs.open_each("pool", &ids).await.map(|opened| opened.len()) });
+        }
+        while let Some(opened) = requests.join_next().await {
+            assert_eq!(opened.unwrap().unwrap(), 1);
+        }
+        assert_eq!(store.gets.load(Ordering::SeqCst), 1);
+        // Loaded once, kept: nothing is downloaded again.
+        packs.open_each("pool", &ids).await.unwrap();
+        assert_eq!(store.gets.load(Ordering::SeqCst), 1);
+        assert!(packs.loading.lock().unwrap().is_empty());
     }
 }

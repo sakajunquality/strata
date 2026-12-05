@@ -16,6 +16,7 @@ object_store = "0.14"
 rusqlite = { version = "0.43", features = ["bundled"] }
 moka = { version = "0.12", features = ["sync"] }
 tokio-stream = "0.1"
+futures = { version = "0.3", default-features = false, features = ["std"] }
 uuid = { version = "1", features = ["v4"] }
 tracing.workspace = true
 tokio-postgres = { version = "0.7", optional = true }

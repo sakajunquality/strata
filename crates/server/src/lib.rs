@@ -26,11 +26,13 @@ mod metrics;
 mod receive_pack;
 mod ssh;
 mod upload_pack;
+mod warm;
 
 use auth::Access;
 pub use compaction::{compact, requeue_crowded, spawn_background, sweep, sweep_orphans, wants_compaction, CompactionReport};
 pub use metrics::Metrics;
 pub use ssh::{host_key, serve_ssh};
+pub use warm::warm;
 
 /// Fetch requests are negotiation only; anything larger is not a git client.
 const MAX_FETCH_REQUEST: usize = 16 << 20;
