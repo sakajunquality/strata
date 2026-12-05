@@ -132,7 +132,7 @@ two_nodes() { # label
 # Runs one backend's tests; a skipped test counts as a failure here.
 conformance() { # module, VAR=value
   local out
-  if ! out="$(cd "$repo_root" && env "$2" $cargo test -q -p strata-store "$1::" -- --nocapture 2>&1)" ||
+  if ! out="$(cd "$repo_root" && env "$2" $cargo test -q -p strata-store "$1::tests::conforms" -- --exact --nocapture 2>&1)" ||
     grep -q "skipped" <<<"$out" || ! grep -q "1 passed" <<<"$out"; then
     echo "$out" | tail -n 30 >&2
     exit 1

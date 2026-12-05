@@ -52,13 +52,14 @@ pub async fn warm(app: &App, count: usize, budget: Duration) -> usize {
                 Ok(Some(repo)) => repo,
                 Ok(None) => continue,
                 Err(e) => {
-                    tracing::warn!(repo = name, "not loading the repository ahead: {e}");
+                    tracing::info!(repo = name, "not loading the repository ahead: {e}");
                     continue;
                 }
             };
             match app.packs.open_each(&repo.pool_id, &repo.packs).await {
                 Ok(_) => loaded += 1,
-                Err(e) => tracing::warn!(repo = name, "not loading the repository ahead: {e:#}"),
+                // Not the node's problem: requests for it will say what is wrong.
+                Err(e) => tracing::info!(repo = name, "not loading the repository ahead: {e:#}"),
             }
         }
     };
