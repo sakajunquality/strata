@@ -437,10 +437,13 @@ async fn upload(
         // between rounds; over HTTP the client repeats it instead.
         return Err(Stop::Refused("fetching over SSH takes git protocol version 2 (git 2.26 or newer, or -c protocol.version=2); HTTP serves older clients".into()));
     }
+    // Bundles are downloaded over HTTP: offered only where a public URL says
+    // how to reach this node, by the name the client asked for.
+    let bundles = app.options.public_url.as_ref().map(|base| format!("{base}/{}.git/bundle", repo_name(path).unwrap_or_default()));
     output.write_all(&upload_pack::advertise()).await?;
     output.flush().await?;
     while let Some(request) = read_request(input).await? {
-        if !gone.unless(answer(app, &granted.repo, request, output)).await?? {
+        if !gone.unless(answer(app, &granted.repo, bundles.as_deref(), request, output)).await?? {
             break;
         }
     }
@@ -448,9 +451,8 @@ async fn upload(
 }
 
 /// Answers one request of a fetch; `false` when that ends the conversation.
-async fn answer(app: &App, repo: &str, request: Bytes, output: &mut (impl AsyncWrite + Unpin)) -> Result<bool, Stop> {
-    // Over SSH, only a public URL says where to download a bundle from.
-    match upload_pack::handle(app, repo, request, app.options.public_url.as_deref()).await {
+async fn answer(app: &App, repo: &str, bundles: Option<&str>, request: Bytes, output: &mut (impl AsyncWrite + Unpin)) -> Result<bool, Stop> {
+    match upload_pack::handle(app, repo, request, bundles).await {
         Ok(body) => {
             let mut stream = body.into_data_stream();
             while let Some(chunk) = stream.next().await {

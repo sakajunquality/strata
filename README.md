@@ -52,11 +52,18 @@ A clone can start from a bundle, as git's `bundle-uri` has it: the pack
 that the last pruning compaction wrote holds everything the refs reached
 then, and nothing else, so with a header naming those refs in front it is a
 git bundle. A client that asks (one recent enough, with
-`git config --global transfer.bundleURI true`; tested with git 2.55) downloads it as a plain file
-from `<repo>.git/bundle/<pack>`, streamed from object storage, and then
-fetches only what was pushed since. No pack is planned or written for it.
-Over SSH, the bundle is offered only where `--public-url` says how to reach
-the node over HTTP. Clients that do not ask clone as before.
+`git config --global transfer.bundleURI true`; tested with git 2.55)
+downloads it as a plain file from `<repo>.git/bundle/<pack>`, streamed from
+object storage, and then fetches only what was pushed since. No pack is
+planned or written for it. The bundle is offered and served only while
+every ref it names is still reachable from the repository's refs: once a
+branch is deleted or force-pushed away from history nothing else has, it
+stops until the next pruning compaction makes a new one, and clients clone
+as before. Over HTTP the bundle's address is given relative to the one the
+client fetches from. Over SSH it is offered only where `--public-url` says
+how to reach the node over HTTP, and downloading it takes credentials the
+authorization hook accepts over HTTP; without them git falls back to an
+ordinary clone. Clients that do not ask clone as before.
 
 A request reads only the refs it is about: the ones a fetch asks to have
 listed, the ones a push updates, the one a revision names. A repository with

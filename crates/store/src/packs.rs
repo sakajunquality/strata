@@ -663,7 +663,8 @@ impl PackStore {
     /// header: the refs it holds everything for). For a pack closed under
     /// reachability from those refs, and before it is listed anywhere.
     pub async fn put_bundle_header(&self, pool_id: &str, pack_id: &str, header: Bytes) -> anyhow::Result<()> {
-        self.blocks.store.put(&object_path(pool_id, pack_id, BUNDLE), header.into()).await.context("storing a bundle header")?;
+        self.blocks.store.put(&object_path(pool_id, pack_id, BUNDLE), header.clone().into()).await.context("storing a bundle header")?;
+        self.bundles.insert(cache_key(pool_id, pack_id), Some(header));
         Ok(())
     }
 

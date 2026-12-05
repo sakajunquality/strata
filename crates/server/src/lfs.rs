@@ -117,7 +117,7 @@ async fn authorize(app: &App, headers: &HeaderMap, name: &str, access: Access) -
 }
 
 /// Where clients reach this node, for the addresses a batch answers with.
-pub(crate) fn base_url(app: &App, headers: &HeaderMap) -> String {
+fn base_url(app: &App, headers: &HeaderMap) -> String {
     if let Some(base) = &app.options.public_url {
         return base.clone();
     }

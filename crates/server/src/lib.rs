@@ -360,9 +360,7 @@ async fn route(app: &App, method: Method, uri: &Uri, headers: &HeaderMap, body: 
         };
     }
 
-    // Always with `.git`, as bundle-uri hands it out: a repository may have a
-    // directory named `bundle` in its name.
-    if let Some((name, pack_id)) = path.rsplit_once(".git/bundle/").filter(|(_, pack_id)| !pack_id.contains('/')) {
+    if let Some((name, pack_id)) = path.rsplit_once("/bundle/").filter(|(_, pack_id)| !pack_id.contains('/')) {
         if method != Method::GET {
             return Err(method_not_allowed());
         }
@@ -380,7 +378,9 @@ async fn route(app: &App, method: Method, uri: &Uri, headers: &HeaderMap, body: 
             .map_err(|_| HttpError::new(StatusCode::PAYLOAD_TOO_LARGE, "fetch request too large"))?;
         let body = decode_body(headers, body)?;
         let response = if wants_v2(headers) {
-            upload_pack::handle(app, &granted.repo, body, Some(&lfs::base_url(app, headers))).await?
+            // Relative to the URL the client fetches from: its scheme, host,
+            // credentials and the repository's name as the client knows it.
+            upload_pack::handle(app, &granted.repo, body, Some("bundle")).await?
         } else {
             let repo = app.meta.get_repo(&granted.repo, &RefScope::none()).await?.ok_or_else(HttpError::not_found)?;
             upload_pack::handle_v0(app, repo, body).await?

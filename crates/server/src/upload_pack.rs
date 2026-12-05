@@ -74,13 +74,14 @@ fn parse(body: &[u8]) -> Result<Request<'_>, HttpError> {
     Ok(Request { command, args })
 }
 
-/// Answers a v2 command. `base`: where the server's HTTP URLs start, for the
+/// Answers a v2 command. `bundles`: what URIs of bundles start with for the
 /// client that sent it (see [`crate::bundle::advertise`]).
-pub(crate) async fn handle(app: &App, name: &str, body: Bytes, base: Option<&str>) -> Result<Body, HttpError> {
+pub(crate) async fn handle(app: &App, name: &str, body: Bytes, bundles: Option<&str>) -> Result<Body, HttpError> {
     let request = parse(&body)?;
     match request.command {
         b"ls-refs" => Ok(ls_refs(app, name, &request.args).await?.into()),
-        b"bundle-uri" => Ok(crate::bundle::advertise(app, name, base).await?.into()),
+        b"bundle-uri" if request.args.is_empty() => Ok(crate::bundle::advertise(app, name, bundles).await?.into()),
+        b"bundle-uri" => Err(HttpError::bad_request("bundle-uri takes no arguments")),
         b"fetch" => {
             // A fetch names objects, not refs: none are read unless it turns out to name one.
             let repo = app.meta.get_repo(name, &RefScope::none()).await?.ok_or_else(HttpError::not_found)?;

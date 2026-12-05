@@ -2086,7 +2086,9 @@ async fn maintenance_under_way_on_any_node_is_listed() {
 }
 
 /// A clone that asks (`transfer.bundleURI`) starts from the bundle the last
-/// pruning compaction left, and fetches only what was pushed since.
+/// pruning compaction left, and fetches only what was pushed since; once a
+/// branch is deleted or force-pushed so that the bundle holds what no ref
+/// reaches any more, it is no longer offered or served.
 #[tokio::test(flavor = "multi_thread")]
 async fn clones_start_from_the_bundle_a_compaction_left() {
     let options = Options { auto_create: true, compact_at: usize::MAX, ..Options::default() };
@@ -2094,59 +2096,82 @@ async fn clones_start_from_the_bundle_a_compaction_left() {
     let url = format!("{base}/acme/bundled.git");
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
+    let work = root.join("work");
 
-    let push = |root: std::path::PathBuf, url: String, from: u32, to: u32| {
+    // Runs git in the working copy, off the async threads.
+    let run = |args: Vec<String>| {
+        let work = work.clone();
+        tokio::task::spawn_blocking(move || git(&work, &args.iter().map(String::as_str).collect::<Vec<_>>()))
+    };
+    let commits = |from: u32, to: u32| {
+        let work = work.clone();
         tokio::task::spawn_blocking(move || {
-            let work = root.join("work");
-            if !work.exists() {
-                std::fs::create_dir_all(&work).unwrap();
-                git(&work, &["init", "-q", "-b", "main"]);
-            }
             let mut last = String::new();
             for n in from..=to {
                 let body: String = (0..500).map(|i| format!("version {n} line {i}\n")).collect();
                 std::fs::write(work.join("notes.txt"), body).unwrap();
                 last = commit_on(&work, n, &format!("commit {n}"));
             }
-            git(&work, &["push", "-q", &url, "main"]);
             last
         })
     };
-    let clone = |root: std::path::PathBuf, url: String, name: &'static str| {
+    // Clones with bundle-uri on; returns HEAD and the refs the bundle brought.
+    let clone = |name: &'static str| {
+        let (root, url) = (root.clone(), url.clone());
         tokio::task::spawn_blocking(move || {
-            git(&root, &["-c", "transfer.bundleURI=true", "clone", "-q", &url, name]);
             let dir = root.join(name);
+            git(&root, &["-c", "transfer.bundleURI=true", "clone", "-q", &url, name]);
             git(&dir, &["fsck", "--strict"]);
             (git(&dir, &["rev-parse", "HEAD"]), git(&dir, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/bundles"]))
         })
     };
+    let download = |pack_id: String| {
+        let (root, url) = (root.clone(), url.clone());
+        tokio::task::spawn_blocking(move || {
+            let path = root.join(format!("{pack_id}.bundle"));
+            let fetched = Command::new("curl").args(["-sf", "-o"]).arg(&path).arg(format!("{url}/bundle/{pack_id}")).status().unwrap();
+            fetched.success().then_some(path)
+        })
+    };
+
+    std::fs::create_dir_all(&work).unwrap();
+    run(vec!["init".into(), "-q".into(), "-b".into(), "main".into()]).await.unwrap();
+    let first = commits(1, 3).await.unwrap();
+    run(vec!["push".into(), "-q".into(), url.clone(), "main".into()]).await.unwrap();
+    // A branch with work of its own, and one already merged.
+    run(vec!["checkout".into(), "-q".into(), "-b".into(), "topic".into()]).await.unwrap();
+    let topic = commits(10, 10).await.unwrap();
+    run(vec!["checkout".into(), "-q".into(), "main".into()]).await.unwrap();
+    run(vec!["branch".into(), "merged".into(), "main~1".into()]).await.unwrap();
+    run(vec!["push".into(), "-q".into(), url.clone(), "topic".into(), "merged".into()]).await.unwrap();
 
     // No compaction yet, so no bundle: an ordinary clone.
-    let first = push(root.clone(), url.clone(), 1, 3).await.unwrap();
-    let (head, bundled) = clone(root.clone(), url.clone(), "before").await.unwrap();
+    let (head, bundled) = clone("before").await.unwrap();
     assert_eq!(head, first);
     assert_eq!(bundled, "");
 
     compact(&app, "acme/bundled", true).await.unwrap().expect("a pack to rewrite");
-    let latest = push(root.clone(), url.clone(), 4, 5).await.unwrap();
-    let (head, bundled) = clone(root.clone(), url.clone(), "after").await.unwrap();
-    assert_eq!(head, latest);
-    assert_eq!(bundled, format!("refs/bundles/heads/main {first}"));
+    let pack_id = app.meta.get_repo("acme/bundled", &strata_store::RefScope::none()).await.unwrap().unwrap().packs[0].clone();
+    let latest = commits(4, 5).await.unwrap();
+    run(vec!["push".into(), "-q".into(), url.clone(), "main".into(), ":merged".into()]).await.unwrap();
 
-    // What is downloaded is a plain git bundle, of the refs at compaction.
-    let repo = app.meta.get_repo("acme/bundled", &strata_store::RefScope::none()).await.unwrap().unwrap();
-    let file = root.join("downloaded.bundle");
-    let (bundle_url, path) = (format!("{url}/bundle/{}", repo.packs[0]), file.clone());
-    tokio::task::spawn_blocking(move || {
-        let fetched = Command::new("curl").args(["-sf", "-o"]).arg(&path).arg(&bundle_url).status().unwrap();
-        assert!(fetched.success());
-        let heads = git(&root.join("before"), &["bundle", "list-heads", path.to_str().unwrap()]);
-        assert!(heads.contains(&format!("{first} refs/heads/main")), "{heads}");
-        git(&root.join("before"), &["bundle", "verify", "-q", path.to_str().unwrap()]);
-        // Nothing but a pack's id is served under that name.
-        let refused = Command::new("curl").args(["-sf", "-o", "/dev/null"]).arg(format!("{url}/bundle/..%2Fsecret")).status().unwrap();
-        assert!(!refused.success());
-    })
-    .await
-    .unwrap();
+    // Moved forward and a merged branch deleted: everything bundled is still reachable.
+    let (head, bundled) = clone("after").await.unwrap();
+    assert_eq!(head, latest);
+    assert!(bundled.contains(&format!("refs/bundles/heads/main {first}")), "{bundled}");
+    assert!(bundled.contains(&format!("refs/bundles/heads/topic {topic}")), "{bundled}");
+
+    // What is downloaded is a plain git bundle.
+    let path = download(pack_id.clone()).await.unwrap().expect("the current bundle is served");
+    let before = root.join("before");
+    tokio::task::spawn_blocking(move || git(&before, &["bundle", "verify", "-q", path.to_str().unwrap()])).await.unwrap();
+    assert!(download("nosuchpack".into()).await.unwrap().is_none());
+
+    // Deleting the branch leaves its commit reachable from nothing: the
+    // bundle would hand it out, so it is not offered or served any more.
+    run(vec!["push".into(), "-q".into(), url.clone(), ":topic".into()]).await.unwrap();
+    let (head, bundled) = clone("deleted").await.unwrap();
+    assert_eq!(head, latest);
+    assert_eq!(bundled, "");
+    assert!(download(pack_id).await.unwrap().is_none());
 }

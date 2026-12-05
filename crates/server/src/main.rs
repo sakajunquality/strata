@@ -165,6 +165,10 @@ async fn run() -> anyhow::Result<()> {
     // and gRPC clients need to be told which one to use.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let args = Args::parse();
+    if let Some(url) = &args.public_url {
+        // Clients are sent to it for large files and bundles.
+        anyhow::ensure!(url.starts_with("https://") || url.starts_with("http://"), "--public-url must be an http(s) URL, such as https://git.example.com");
+    }
 
     std::fs::create_dir_all(&args.data_dir).with_context(|| format!("creating {}", args.data_dir.display()))?;
     let metrics = Arc::new(Metrics::new());

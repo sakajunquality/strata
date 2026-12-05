@@ -9,15 +9,14 @@
 //! file, and then fetch only what was pushed since. No pack is planned or
 //! written for them, and the download is a copy from object storage.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 
 use axum::body::Body;
 use axum::http::{header, StatusCode};
 use axum::response::Response;
 use bytes::Bytes;
-use strata_git::pktline;
-use strata_git::Oid;
-use strata_store::RepoState;
+use strata_git::{pktline, walk, ObjectSource, Oid, PackSet};
+use strata_store::{RefScope, RepoState};
 use tokio_stream::StreamExt;
 
 use crate::{App, HttpError};
@@ -35,50 +34,161 @@ pub(crate) fn header(refs: &BTreeMap<String, Oid>, head: &str) -> Bytes {
     Bytes::from(out)
 }
 
-/// The pack of `repo` that can be handed out as a bundle, if any: the
-/// newest one with a header.
-async fn bundled_pack(app: &App, repo: &RepoState) -> Result<Option<String>, HttpError> {
-    for pack_id in repo.packs.iter().rev() {
-        if app.packs.bundle_header(&repo.pool_id, pack_id).await?.is_some() {
-            return Ok(Some(pack_id.clone()));
+/// How far back the check that a bundle is still current looks: commits
+/// further back than this before the oldest tip it is looking for, and that
+/// tip counts as gone. Commit dates can be out of order by about this much.
+const DATE_SLACK_SECS: i64 = 24 * 60 * 60;
+
+/// At most this many commits are read to decide that a bundle is current;
+/// past it, the bundle is not offered.
+const MAX_CHECK_COMMITS: usize = 1_000_000;
+
+/// The ids a bundle header names, HEAD's line left out.
+fn header_tips(header: &[u8]) -> Option<Vec<Oid>> {
+    let text = std::str::from_utf8(header).ok()?;
+    let mut lines = text.lines();
+    (lines.next()? == "# v2 git bundle").then_some(())?;
+    let mut tips = Vec::new();
+    for line in lines.take_while(|line| !line.is_empty()) {
+        let (oid, name) = line.split_once(' ')?;
+        if name != "HEAD" {
+            tips.push(Oid::from_hex(oid)?);
         }
     }
-    Ok(None)
+    Some(tips)
+}
+
+/// Whether everything `tips` reach is still reachable from `refs`: if a
+/// branch was deleted or force-pushed away since the bundle was made, what
+/// only it reached must not be handed to whoever clones next.
+fn still_reachable(packs: &PackSet, tips: &[Oid], refs: &[Oid]) -> strata_git::Result<bool> {
+    let current: HashSet<&Oid> = refs.iter().collect();
+    let mut missing: HashSet<Oid> = HashSet::new();
+    for tip in tips.iter().filter(|tip| !current.contains(tip)) {
+        // A tag object or anything but a commit that no ref names any more is gone.
+        if packs.commit(tip)?.is_none() {
+            return Ok(false);
+        }
+        missing.insert(*tip);
+    }
+    if missing.is_empty() {
+        return Ok(true);
+    }
+    let mut oldest = i64::MAX;
+    for tip in &missing {
+        oldest = oldest.min(packs.commit(tip)?.map_or(i64::MIN, |c| c.time));
+    }
+    let cutoff = oldest.saturating_sub(DATE_SLACK_SECS);
+    let mut seen = HashSet::new();
+    let mut queue = BinaryHeap::new();
+    for tip in walk::commit_tips(packs, refs)? {
+        if seen.insert(tip) {
+            if let Some(info) = packs.commit(&tip)? {
+                queue.push((info.time, tip));
+            }
+        }
+    }
+    while let Some((time, oid)) = queue.pop() {
+        if time < cutoff || seen.len() > MAX_CHECK_COMMITS {
+            return Ok(false);
+        }
+        if missing.remove(&oid) && missing.is_empty() {
+            return Ok(true);
+        }
+        let Some(commit) = packs.commit(&oid)? else { continue };
+        for parent in commit.parents {
+            if seen.insert(parent) {
+                if let Some(info) = packs.commit(&parent)? {
+                    queue.push((info.time, parent));
+                }
+            }
+        }
+    }
+    Ok(missing.is_empty())
+}
+
+/// The pack of `repo` that can be handed out as a bundle, if any: the
+/// newest one with a header, as long as what it holds is all still
+/// reachable. `repo` must have every ref.
+async fn current_bundle(app: &App, repo: &RepoState) -> Result<Option<(String, Bytes)>, HttpError> {
+    let mut found = None;
+    for pack_id in repo.packs.iter().rev() {
+        if let Some(header) = app.packs.bundle_header(&repo.pool_id, pack_id).await? {
+            found = Some((pack_id.clone(), header));
+            break;
+        }
+    }
+    let Some((pack_id, header)) = found else { return Ok(None) };
+    let Some(tips) = header_tips(&header) else { return Ok(None) };
+    let packs = app.packs.open(&repo.pool_id, &repo.packs).await?;
+    let refs: Vec<Oid> = repo.refs.values().copied().collect();
+    let current = tokio::task::spawn_blocking(move || still_reachable(&packs, &tips, &refs))
+        .await
+        .map_err(anyhow::Error::from)?
+        .map_err(anyhow::Error::from)?;
+    Ok(current.then_some((pack_id, header)))
 }
 
 /// The answer to `command=bundle-uri`: where the repository's bundle is, if
-/// it has one and there is a URL for it. `base`: where its HTTP URLs start,
-/// as the client reached it (`None` when it came another way, as over SSH,
-/// and no public URL is set).
-pub(crate) async fn advertise(app: &App, name: &str, base: Option<&str>) -> Result<Vec<u8>, HttpError> {
+/// it has one. `prefix`: what its URI starts with, `bundle` to be taken
+/// relative to the URL the client fetches from, or an absolute URL; `None`
+/// when there is no way for the client to download it.
+pub(crate) async fn advertise(app: &App, repo: &str, prefix: Option<&str>) -> Result<Vec<u8>, HttpError> {
     let mut out = Vec::new();
-    let repo = app.meta.get_repo(name, &strata_store::RefScope::none()).await?.ok_or_else(HttpError::not_found)?;
-    if let (Some(base), Some(pack_id)) = (base, bundled_pack(app, &repo).await?) {
-        pktline::write(&mut out, "bundle.version=1\n");
-        pktline::write(&mut out, "bundle.mode=all\n");
-        pktline::write(&mut out, format!("bundle.pack.uri={base}/{name}.git/bundle/{pack_id}\n"));
+    if let Some(prefix) = prefix {
+        let state = app.meta.get_repo(repo, &RefScope::All).await?.ok_or_else(HttpError::not_found)?;
+        if let Some((pack_id, _)) = current_bundle(app, &state).await? {
+            pktline::write(&mut out, "bundle.version=1\n");
+            pktline::write(&mut out, "bundle.mode=all\n");
+            pktline::write(&mut out, format!("bundle.pack.uri={prefix}/{pack_id}\n"));
+        }
     }
     pktline::flush(&mut out);
     Ok(out)
 }
 
-/// `GET /<repo>.git/bundle/<pack>`: a pack with its bundle header in front.
-/// Any of the repository's packs with a header, listed or not: one replaced
-/// since a client was pointed at it stays readable until it is swept.
-pub(crate) async fn serve(app: &App, name: &str, pack_id: &str) -> Result<Response, HttpError> {
+/// `GET <repo>/bundle/<pack>`: a pack with its bundle header in front, while
+/// it is the repository's current bundle. One replaced since (by a newer
+/// one, or because what it holds is no longer all reachable) is not found,
+/// and git then fetches as it would have without it.
+pub(crate) async fn serve(app: &App, repo: &str, pack_id: &str) -> Result<Response, HttpError> {
+    let gone = || HttpError::new(StatusCode::NOT_FOUND, "this bundle is no longer current");
     if pack_id.is_empty() || !pack_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Err(HttpError::not_found());
+        return Err(gone());
     }
-    let repo = app.meta.get_repo(name, &strata_store::RefScope::none()).await?.ok_or_else(HttpError::not_found)?;
-    let gone = || HttpError::new(StatusCode::NOT_FOUND, "this bundle is no longer here");
-    let header = app.packs.bundle_header(&repo.pool_id, pack_id).await?.ok_or_else(gone)?;
-    let pack = app.packs.pack_get(&repo.pool_id, pack_id).await?.ok_or_else(gone)?;
+    let state = app.meta.get_repo(repo, &RefScope::All).await?.ok_or_else(HttpError::not_found)?;
+    let header = match current_bundle(app, &state).await? {
+        Some((current, header)) if current == pack_id => header,
+        _ => return Err(gone()),
+    };
+    let pack = app.packs.pack_get(&state.pool_id, pack_id).await?.ok_or_else(gone)?;
     let size = header.len() as u64 + pack.meta.size;
-    app.metrics.bundle_bytes.inc_by(size);
-    let body = tokio_stream::once(Ok::<Bytes, object_store::Error>(header)).chain(pack.into_stream());
+    let sent = app.metrics.bundle_bytes.clone();
+    let body = tokio_stream::once(Ok::<Bytes, object_store::Error>(header)).chain(pack.into_stream()).map(move |chunk| {
+        if let Ok(bytes) = &chunk {
+            sent.inc_by(bytes.len() as u64);
+        }
+        chunk
+    });
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, "application/x-git-bundle")
         .header(header::CONTENT_LENGTH, size)
         .body(Body::from_stream(body))
         .expect("static headers are valid"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_header_reads_back_as_its_tips() {
+        let (a, b) = (Oid::from_hex("a".repeat(40)).unwrap(), Oid::from_hex("b".repeat(40)).unwrap());
+        let refs = BTreeMap::from([("refs/heads/main".to_string(), a), ("refs/tags/v1".to_string(), b)]);
+        let header = header(&refs, "refs/heads/main");
+        assert!(header.starts_with(format!("# v2 git bundle\n{a} HEAD\n").as_bytes()));
+        assert!(header.ends_with(b"\n\n"));
+        assert_eq!(header_tips(&header), Some(vec![a, b]));
+        assert_eq!(header_tips(b"# v3 git bundle\n\n"), None);
+    }
 }
