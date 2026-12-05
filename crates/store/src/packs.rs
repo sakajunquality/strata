@@ -140,17 +140,28 @@ impl PackData for RemotePack {
     /// lasts. Blocks in the cache are only held.
     fn prefetch(&self, ranges: &[std::ops::Range<u64>], held: &mut Vec<Prefetched>) -> strata_git::Result<bool> {
         let blocks = &self.blocks;
+        // No more blocks than could ever be held: what a pack asks for is
+        // the pusher's choice, and may span far more than the room there is.
+        let most = (blocks.max_pinned / blocks.block_size.max(1)) as usize + 1;
         let mut wanted = Vec::new();
         let mut seen = HashSet::new();
-        for range in ranges.iter().filter(|range| range.start < self.size) {
+        let mut complete = true;
+        'ranges: for range in ranges.iter().filter(|range| range.start < self.size) {
             let last = range.end.clamp(range.start + 1, self.size) - 1;
-            wanted.extend((range.start / blocks.block_size..=last / blocks.block_size).filter(|block| seen.insert(*block)));
+            for block in range.start / blocks.block_size..=last / blocks.block_size {
+                if seen.insert(block) {
+                    if wanted.len() == most {
+                        complete = false;
+                        break 'ranges;
+                    }
+                    wanted.push(block);
+                }
+            }
         }
 
         // Hold what is here already, and set room aside for the rest.
         let mut pin = Pin { blocks: blocks.clone(), keys: Vec::new() };
         let mut to_fetch = Vec::new();
-        let mut complete = true;
         {
             let mut pinned = blocks.pinned();
             for block in wanted {
@@ -290,6 +301,27 @@ pub struct PackStore {
     /// nothing loaded, would otherwise do for every request at once.
     loading: Mutex<HashMap<String, Arc<OnceCell<Arc<PackFile>>>>>,
     next_id: AtomicU64,
+}
+
+/// Forgets a load once it is over, when its caller returns or gives up: as
+/// soon as the pack is loaded, or, had it failed, once nobody else waits on
+/// it. A failed load forgotten while others still wait would let a newcomer
+/// start a second download beside the one they take over.
+struct Loading<'a> {
+    loading: &'a Mutex<HashMap<String, Arc<OnceCell<Arc<PackFile>>>>>,
+    key: String,
+    cell: Arc<OnceCell<Arc<PackFile>>>,
+}
+
+impl Drop for Loading<'_> {
+    fn drop(&mut self) {
+        let mut loading = self.loading.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ours = loading.get(&self.key).is_some_and(|current| Arc::ptr_eq(current, &self.cell));
+        // Held by the map and by this guard alone: nobody else waits.
+        if ours && (self.cell.initialized() || Arc::strong_count(&self.cell) == 2) {
+            loading.remove(&self.key);
+        }
+    }
 }
 
 /// Packs of one repository loaded at a time, when none of them is loaded yet.
@@ -479,13 +511,10 @@ impl PackStore {
             return Ok(pack);
         }
         let cell = self.loading.lock().unwrap().entry(key.clone()).or_default().clone();
-        // Should the load fail, the next of those waiting tries again.
-        let loaded = cell.get_or_try_init(|| self.fetch(pool_id, pack_id)).await.cloned();
-        let mut loading = self.loading.lock().unwrap();
-        if loading.get(&key).is_some_and(|current| Arc::ptr_eq(current, &cell)) {
-            loading.remove(&key);
-        }
-        loaded
+        let load = Loading { loading: &self.loading, key, cell };
+        // Should the load fail, or its caller give up on it, the next of
+        // those waiting tries again.
+        load.cell.get_or_try_init(|| self.fetch(pool_id, pack_id)).await.cloned()
     }
 
     /// Downloads a pack's index and sidecars, all at once.
@@ -926,6 +955,27 @@ mod tests {
         // Loaded once, kept: nothing is downloaded again.
         packs.open_each("pool", &ids).await.unwrap();
         assert_eq!(store.gets.load(Ordering::SeqCst), 1);
+        assert!(packs.loading.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn loads_that_fail_or_are_given_up_on_leave_nothing_behind() {
+        let store = Arc::new(SlowCounting { inner: InMemory::new(), gets: AtomicU64::new(0) });
+        let writer = strata_git::pack::PackWriter::recording(Vec::new(), 0).unwrap();
+        let empty = writer.finish().unwrap();
+        let index = PackIndex::new(empty.entries, empty.checksum);
+        store.put(&object_path("pool", "abc", PACK), Bytes::from(empty.out).into()).await.unwrap();
+        store.put(&object_path("pool", "abc", INDEX), index.encoded().clone().into()).await.unwrap();
+        let packs = PackStore::new(store.clone(), CacheConfig::default());
+
+        assert!(packs.open_each("pool", &["missing".to_string()]).await.is_err());
+        assert!(packs.loading.lock().unwrap().is_empty());
+
+        // Given up on while its index downloads (the store takes 50ms).
+        let ids = vec!["abc".to_string()];
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(10), packs.open_each("pool", &ids)).await.is_err());
+        assert!(packs.loading.lock().unwrap().is_empty());
+        assert_eq!(packs.open_each("pool", &ids).await.unwrap().len(), 1);
         assert!(packs.loading.lock().unwrap().is_empty());
     }
 }
