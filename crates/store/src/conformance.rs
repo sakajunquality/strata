@@ -88,13 +88,14 @@ async fn refs_are_read_by_scope(store: &dyn MetaStore) {
 async fn refs_are_read_by_when_they_were_written(store: &dyn MetaStore) {
     let name = unique("recent");
     store.create_repo(&name).await.unwrap();
+    let before = crate::meta::unix_now();
     let update = |ref_name: &str, old: Option<Oid>, new: Option<Oid>| RefUpdate { name: ref_name.into(), old, new };
     let ref_updates = ["refs/heads/main", "refs/heads/a", "refs/heads/b", "refs/heads/c"].iter().map(|n| update(n, None, Some(oid(1)))).collect();
     store.commit(&name, Txn { ref_updates, ..Txn::default() }).await.unwrap();
 
-    // Into the next second, so that what follows is strictly later.
-    let before = crate::meta::unix_now();
-    while crate::meta::unix_now() == before {
+    // Into a later second, so that what follows is strictly later.
+    let written = crate::meta::unix_now();
+    while crate::meta::unix_now() == written {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     let since = crate::meta::unix_now();
