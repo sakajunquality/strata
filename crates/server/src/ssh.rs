@@ -390,7 +390,7 @@ async fn finish(app: &App, write: russh::ChannelWriteHalf<Msg>, mut output: impl
 /// One request of a client: packets up to and including a flush. `None` when
 /// the client has nothing more to ask, which it says with a lone flush or by
 /// closing its side.
-async fn read_request(input: &mut (impl AsyncRead + Unpin)) -> Result<Option<Bytes>, Stop> {
+async fn read_request(input: &mut (impl AsyncRead + Unpin), limit: usize) -> Result<Option<Bytes>, Stop> {
     let malformed = || Stop::Refused("malformed request".into());
     let mut request = Vec::new();
     loop {
@@ -401,6 +401,11 @@ async fn read_request(input: &mut (impl AsyncRead + Unpin)) -> Result<Option<Byt
             Err(e) => return Err(e.into()),
         }
         let len = std::str::from_utf8(&header).ok().and_then(|h| usize::from_str_radix(h, 16).ok()).ok_or_else(malformed)?;
+        // Whole packets count, the flush that ends the request included, and
+        // before anything more is read.
+        if request.len() + len.max(4) > limit {
+            return Err(Stop::Refused(if limit == receive_pack::MAX_COMMANDS { receive_pack::too_many_commands() } else { "request too large".into() }));
+        }
         request.extend_from_slice(&header);
         match len {
             0 => return Ok((request.len() > 4).then(|| request.into())),
@@ -412,9 +417,6 @@ async fn read_request(input: &mut (impl AsyncRead + Unpin)) -> Result<Option<Byt
                 request.resize(at + len - 4, 0);
                 input.read_exact(&mut request[at..]).await?;
             }
-        }
-        if request.len() > MAX_FETCH_REQUEST {
-            return Err(Stop::Refused("request too large".into()));
         }
     }
 }
@@ -442,7 +444,7 @@ async fn upload(
     let bundles = app.options.public_url.as_ref().map(|base| format!("{base}/{}.git/bundle", repo_name(path).unwrap_or_default()));
     output.write_all(&upload_pack::advertise()).await?;
     output.flush().await?;
-    while let Some(request) = read_request(input).await? {
+    while let Some(request) = read_request(input, MAX_FETCH_REQUEST).await? {
         if !gone.unless(answer(app, &granted.repo, bundles.as_deref(), request, output)).await?? {
             break;
         }
@@ -499,8 +501,15 @@ async fn receive(app: &App, presented: Presented<'_>, path: &str, input: &mut (i
     drop(repo);
 
     // A client with nothing to push leaves after the list of refs.
-    let Some(commands) = read_request(input).await? else {
-        return Ok(());
+    // A push names every ref it updates; a mirror of a large repository, hundreds of thousands.
+    let commands = match read_request(input, receive_pack::MAX_COMMANDS).await {
+        Ok(Some(commands)) => commands,
+        Ok(None) => return Ok(()),
+        Err(Stop::Refused(reason)) => {
+            tracing::info!(repo = granted.repo.as_str(), "push refused: {reason}");
+            return Err(Stop::Refused(reason));
+        }
+        Err(e) => return Err(e),
     };
     // The same request as over HTTP is put together from the stream: the
     // commands, then the pack. Nothing marks the pack's end but the pack
@@ -655,6 +664,23 @@ mod tests {
 
     use super::*;
     use crate::Options;
+
+    #[tokio::test]
+    async fn a_request_is_read_up_to_its_limit_flush_included() {
+        let mut request = Vec::new();
+        for i in 0..100 {
+            strata_git::pktline::write(&mut request, format!("{} {} refs/heads/b{i}\n", "0".repeat(40), "1".repeat(40)));
+        }
+        strata_git::pktline::flush(&mut request);
+        let read = |limit: usize| {
+            let mut input = &request[..];
+            async move { read_request(&mut input, limit).await }
+        };
+        assert!(matches!(read(request.len()).await, Ok(Some(got)) if got.len() == request.len()));
+        for over in 1..=4 {
+            assert!(matches!(read(request.len() - over).await, Err(Stop::Refused(reason)) if reason == "request too large"), "{over}");
+        }
+    }
 
     #[test]
     fn commands_are_parsed_as_git_sends_them() {

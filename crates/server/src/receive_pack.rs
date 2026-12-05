@@ -16,8 +16,18 @@ use crate::auth::Granted;
 use crate::upload_pack::AGENT;
 use crate::{blocking, App, HttpError};
 
-/// Upper bound on the ref-update commands of one push.
-const MAX_COMMANDS: usize = 16 << 20;
+/// Upper bound on the ref-update commands of one push: room for about half a
+/// million new branches, as a mirror of a large repository sends.
+pub(crate) const MAX_COMMANDS: usize = 64 << 20;
+/// How long the rest of a push refused for its size is read, so that git
+/// shows the reason rather than a dropped connection. A client that is still
+/// sending after that is cut off.
+const DRAIN_LIMIT: Duration = Duration::from_secs(30);
+
+/// Why a push of more than [`MAX_COMMANDS`] is refused, over HTTP and SSH.
+pub(crate) fn too_many_commands() -> String {
+    format!("too many ref updates in one push (over {} MiB of commands); push the refs in batches", MAX_COMMANDS >> 20)
+}
 /// Times a push is re-validated when the pool is pruned underneath it.
 const PUSH_ATTEMPTS: usize = 3;
 
@@ -113,20 +123,21 @@ pub(crate) fn valid_ref_name(name: &str) -> bool {
 }
 
 /// Finds where the command list ends (just past its flush packet), or
-/// `None` if `buf` does not hold all of it yet.
-fn commands_end(buf: &[u8]) -> Result<Option<usize>, HttpError> {
-    let mut pos = 0;
+/// `None` if `buf` does not hold all of it yet. `pos` is where the next
+/// packet starts: it carries over between calls as `buf` grows, so the
+/// commands are scanned once however many pieces they arrive in.
+fn commands_end(buf: &[u8], pos: &mut usize) -> Result<Option<usize>, HttpError> {
     loop {
-        let Some(header) = buf.get(pos..pos + 4) else { return Ok(None) };
+        let Some(header) = buf.get(*pos..*pos + 4) else { return Ok(None) };
         let len = std::str::from_utf8(header)
             .ok()
             .and_then(|h| usize::from_str_radix(h, 16).ok())
             .ok_or_else(|| HttpError::bad_request("malformed push request"))?;
         match len {
-            0 => return Ok(Some(pos + 4)),
+            0 => return Ok(Some(*pos + 4)),
             1..=3 => return Err(HttpError::bad_request("malformed push request")),
-            _ if buf.len() < pos + len => return Ok(None),
-            _ => pos += len,
+            _ if buf.len() < *pos + len => return Ok(None),
+            _ => *pos += len,
         }
     }
 }
@@ -180,23 +191,49 @@ pub(crate) async fn spool(app: &App, first: Bytes, mut body: BodyDataStream) -> 
 }
 
 pub(crate) async fn handle(app: &App, granted: &Granted, body: Body) -> Result<Vec<u8>, HttpError> {
-    let name = granted.repo.as_str();
-    let mut body = body.into_data_stream();
-    let mut head = BytesMut::new();
-    let end = loop {
-        if let Some(end) = commands_end(&head)? {
-            break end;
+    let result = receive(app, granted, body).await;
+    if let Err(e) = &result {
+        // Server faults are logged where they happen; this is for the pushes
+        // refused before any ref was looked at, which git may report only as
+        // a dropped connection.
+        if e.status.is_client_error() {
+            tracing::info!(repo = granted.repo.as_str(), status = e.status.as_u16(), "push refused: {}", e.message);
         }
-        if head.len() > MAX_COMMANDS {
-            return Err(HttpError::bad_request("too many ref updates in one push"));
+    }
+    result
+}
+
+/// Reads a push's commands: what arrived so far, and where the commands end
+/// in it. `None` for an empty request. Refuses more than `limit` bytes of
+/// commands, after reading the rest of the request for up to `drain`.
+async fn read_commands(body: &mut BodyDataStream, limit: usize, drain: Duration) -> Result<Option<(Bytes, usize)>, HttpError> {
+    let mut head = BytesMut::new();
+    let mut scanned = 0;
+    loop {
+        let end = commands_end(&head, &mut scanned)?;
+        if end.is_none_or(|end| end > limit) && head.len() > limit {
+            // Read the rest before answering: a client still sending when the
+            // answer comes sees only a dropped connection, not the reason.
+            // Nothing read is kept, and a client that keeps sending is cut off.
+            drop(head);
+            let _ = tokio::time::timeout(drain, async { while let Some(Ok(_)) = body.next().await {} }).await;
+            return Err(HttpError::bad_request(too_many_commands()));
+        }
+        if let Some(end) = end {
+            return Ok(Some((head.freeze(), end)));
         }
         match body.next().await {
             Some(chunk) => head.extend_from_slice(&chunk.map_err(|_| HttpError::bad_request("push was interrupted"))?),
-            None if head.is_empty() => return Ok(Vec::new()),
+            None if head.is_empty() => return Ok(None),
             None => return Err(HttpError::bad_request("malformed push request")),
         }
-    };
-    let head = head.freeze();
+    }
+}
+
+async fn receive(app: &App, granted: &Granted, body: Body) -> Result<Vec<u8>, HttpError> {
+    let name = granted.repo.as_str();
+    let mut body = body.into_data_stream();
+    let Some((head, end)) = read_commands(&mut body, MAX_COMMANDS, DRAIN_LIMIT).await? else { return Ok(Vec::new()) };
     let (commands, caps) = parse_commands(&head[..end])?;
     if commands.is_empty() {
         // git probes with a bare flush packet before sending a large chunked push.
@@ -524,7 +561,75 @@ async fn apply(
 
 #[cfg(test)]
 mod tests {
-    use super::valid_ref_name;
+    use std::time::Duration;
+
+    use axum::body::Body;
+    use bytes::Bytes;
+
+    use super::{commands_end, read_commands, valid_ref_name};
+
+    fn commands(count: usize) -> Vec<u8> {
+        let mut body = Vec::new();
+        for i in 0..count {
+            strata_git::pktline::write(&mut body, format!("{} {} refs/heads/b{i}\n", "0".repeat(40), "1".repeat(40)));
+        }
+        strata_git::pktline::flush(&mut body);
+        body
+    }
+
+    fn in_pieces(body: &[u8], piece: usize) -> Body {
+        let pieces: Vec<Result<Bytes, std::io::Error>> = body.chunks(piece).map(|c| Ok(Bytes::copy_from_slice(c))).collect();
+        Body::from_stream(tokio_stream::iter(pieces))
+    }
+
+    #[tokio::test]
+    async fn commands_up_to_the_limit_are_read_and_beyond_it_refused() {
+        let body = commands(100);
+        for piece in [1, 64, body.len()] {
+            let mut stream = in_pieces(&body, piece).into_data_stream();
+            let (_, end) = read_commands(&mut stream, body.len(), Duration::from_secs(1)).await.ok().flatten().expect("within the limit");
+            assert_eq!(end, body.len());
+            // Over by a byte, whether or not the flush came in the piece that crossed the limit.
+            let mut stream = in_pieces(&body, piece).into_data_stream();
+            let refused = read_commands(&mut stream, body.len() - 1, Duration::from_secs(1)).await.expect_err("over the limit");
+            assert!(refused.message.contains("in batches"), "{}", refused.message);
+        }
+        assert!(matches!(read_commands(&mut Body::empty().into_data_stream(), 10, Duration::from_secs(1)).await, Ok(None)));
+    }
+
+    #[tokio::test]
+    async fn a_refused_push_still_sending_is_cut_off() {
+        let endless = tokio_stream::StreamExt::chain(
+            tokio_stream::iter([Ok::<_, std::io::Error>(Bytes::from(commands(100)))]),
+            tokio_stream::pending(),
+        );
+        let mut stream = Body::from_stream(endless).into_data_stream();
+        let refused = tokio::time::timeout(Duration::from_secs(5), read_commands(&mut stream, 10, Duration::from_millis(100)))
+            .await
+            .expect("cut off, not waited on for ever")
+            .expect_err("over the limit");
+        assert!(refused.message.contains("in batches"));
+    }
+
+    #[test]
+    fn the_command_list_end_is_found_however_it_arrives() {
+        let mut body = Vec::new();
+        for i in 0..1000 {
+            let line = format!("{} {} refs/heads/b{i}\n", "0".repeat(40), "1".repeat(40));
+            strata_git::pktline::write(&mut body, line);
+        }
+        strata_git::pktline::flush(&mut body);
+        let end = body.len();
+        body.extend_from_slice(b"PACK");
+        for piece in [1, 3, 7, 4096, body.len()] {
+            let (mut pos, mut seen, mut found) = (0, 0, None);
+            while found.is_none() && seen < body.len() {
+                seen = (seen + piece).min(body.len());
+                found = commands_end(&body[..seen], &mut pos).ok().expect("well formed");
+            }
+            assert_eq!(found, Some(end), "pieces of {piece} bytes");
+        }
+    }
 
     #[test]
     fn ref_names() {
