@@ -28,6 +28,7 @@ fn main_ref(old: Option<Oid>, new: Option<Oid>) -> RefUpdate {
 pub async fn check(store: Arc<dyn MetaStore>) {
     cas_and_manifest(&*store).await;
     refs_are_read_by_scope(&*store).await;
+    refs_are_read_by_when_they_were_written(&*store).await;
     versions_guard_against_changes_in_between(&*store).await;
     leases(&*store).await;
     events_and_deletion(&*store).await;
@@ -81,6 +82,36 @@ async fn refs_are_read_by_scope(store: &dyn MetaStore) {
     store.commit(&name, Txn { set_head: Some("refs/heads/unborn".into()), ..Txn::default() }).await.unwrap();
     assert!(read(RefScope::none()).await.is_empty());
     assert_eq!(read(RefScope::Prefixes(strings(&["refs/tags/"]))).await, ["refs/tags/v1"]);
+}
+
+/// A reader asking for refs written lately gets those, and the one HEAD points at.
+async fn refs_are_read_by_when_they_were_written(store: &dyn MetaStore) {
+    let name = unique("recent");
+    store.create_repo(&name).await.unwrap();
+    let update = |ref_name: &str, old: Option<Oid>, new: Option<Oid>| RefUpdate { name: ref_name.into(), old, new };
+    let ref_updates = ["refs/heads/main", "refs/heads/a", "refs/heads/b", "refs/heads/c"].iter().map(|n| update(n, None, Some(oid(1)))).collect();
+    store.commit(&name, Txn { ref_updates, ..Txn::default() }).await.unwrap();
+
+    // Into the next second, so that what follows is strictly later.
+    let before = crate::meta::unix_now();
+    while crate::meta::unix_now() == before {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let since = crate::meta::unix_now();
+    let ref_updates = vec![
+        update("refs/heads/a", Some(oid(1)), Some(oid(2))),
+        update("refs/heads/b", Some(oid(1)), None),
+        update("refs/heads/d", None, Some(oid(2))),
+    ];
+    store.commit(&name, Txn { ref_updates, ..Txn::default() }).await.unwrap();
+
+    let read = |scope: RefScope| {
+        let name = name.clone();
+        async move { store.get_repo(&name, &scope).await.unwrap().unwrap().refs.into_keys().collect::<Vec<_>>() }
+    };
+    assert_eq!(read(RefScope::UpdatedSince(since)).await, ["refs/heads/a", "refs/heads/d", "refs/heads/main"]);
+    assert_eq!(read(RefScope::UpdatedSince(before)).await, ["refs/heads/a", "refs/heads/c", "refs/heads/d", "refs/heads/main"]);
+    assert_eq!(read(RefScope::UpdatedSince(i64::MAX)).await, ["refs/heads/main"]);
 }
 
 async fn cas_and_manifest(store: &dyn MetaStore) {

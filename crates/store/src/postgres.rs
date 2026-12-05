@@ -33,8 +33,21 @@ CREATE TABLE IF NOT EXISTS refs (
     repo TEXT NOT NULL REFERENCES repos (name) ON DELETE CASCADE,
     name TEXT COLLATE "C" NOT NULL,
     oid  TEXT NOT NULL,
+    -- When the ref was last written, Unix seconds. NULL: before this was kept.
+    updated_at BIGINT,
     PRIMARY KEY (repo, name)
 );
+-- Refs that were there before count as written when the column was added:
+-- recent for a while, then as old as they are.
+DO $$ BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'refs' AND column_name = 'updated_at'
+    ) THEN
+        ALTER TABLE refs ADD COLUMN updated_at BIGINT;
+        UPDATE refs SET updated_at = extract(epoch FROM now())::bigint;
+    END IF;
+END $$;
 -- Ref names are ordered byte by byte, so that the refs under a prefix are a
 -- range of the primary key. Tables created before this are changed over once.
 DO $$ BEGIN
@@ -107,8 +120,8 @@ BEGIN
         RETURN 'packs';
     END IF;
 
-    INSERT INTO refs (repo, name, oid) SELECT p_repo, * FROM unnest(p_set_names, p_set_oids)
-        ON CONFLICT (repo, name) DO UPDATE SET oid = excluded.oid;
+    INSERT INTO refs (repo, name, oid, updated_at) SELECT p_repo, n, o, p_now FROM unnest(p_set_names, p_set_oids) AS u(n, o)
+        ON CONFLICT (repo, name) DO UPDATE SET oid = excluded.oid, updated_at = excluded.updated_at;
     DELETE FROM refs WHERE repo = p_repo AND name = ANY(p_deleted);
     DELETE FROM packs WHERE pool_id = v_pool AND pack_id = ANY(p_remove_packs);
     INSERT INTO garbage (pool_id, pack_id, removed_at) SELECT v_pool, pack_id, p_now FROM unnest(p_remove_packs) AS pack_id
@@ -230,12 +243,19 @@ impl MetaStore for PostgresMetaStore {
         // The three are sent together and answered together. The ref HEAD
         // points at comes whatever was asked for.
         const HEAD: &str = "(SELECT head FROM repos WHERE name = $1)";
-        let (names, low, high);
+        let (names, low, high, since);
         let (sql, params): (String, Vec<&(dyn tokio_postgres::types::ToSql + Sync)>) = match scope {
             RefScope::All => ("SELECT name, oid FROM refs WHERE repo = $1".into(), vec![&name]),
             RefScope::Names(wanted) => {
                 names = wanted.iter().map(String::as_str).collect::<Vec<&str>>();
                 (format!("SELECT name, oid FROM refs WHERE repo = $1 AND (name = ANY($2) OR name = {HEAD})"), vec![&name, &names])
+            }
+            RefScope::UpdatedSince(at) => {
+                since = *at;
+                (
+                    format!("SELECT name, oid FROM refs WHERE repo = $1 AND (updated_at IS NULL OR updated_at >= $2 OR name = {HEAD})"),
+                    vec![&name, &since],
+                )
             }
             RefScope::Prefixes(prefixes) => {
                 // Names are ordered byte by byte, so a prefix is a range of the primary key.

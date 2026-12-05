@@ -2210,3 +2210,74 @@ async fn a_repository_named_bundle_is_fetched_and_pushed() {
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_is_shown_only_the_refs_written_lately() {
+    let options = Options { auto_create: true, compact_at: usize::MAX, push_refs_recent: Some(Duration::from_secs(2)), ..Options::default() };
+    let (base, _app) = start_with(options).await;
+    tokio::task::spawn_blocking(move || {
+        let url = format!("{base}/acme/many.git");
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        git(&work, &["init", "-q", "-b", "main"]);
+        std::fs::write(work.join("a.txt"), "base\n").unwrap();
+        let first = commit_on(&work, 1, "base");
+        for branch in ["topic", "stale", "gone"] {
+            git(&work, &["branch", branch]);
+        }
+        git(&work, &["tag", "-a", "-m", "first", "v1"]);
+        git(&work, &["remote", "add", "origin", &url]);
+        git(&work, &["push", "-q", "origin", "--all"]);
+        git(&work, &["push", "-q", "origin", "--tags"]);
+        let remote = |name: &str| git(&work, &["ls-remote", "origin", name]).split('\t').next().unwrap_or_default().to_string();
+        fn every<'a>(args: &[&'a str]) -> Vec<&'a str> {
+            [&["-c", "http.extraHeader=Strata-Push-Refs: all"][..], args].concat()
+        }
+
+        // What a push is shown: as of now, only the ref HEAD points at.
+        std::thread::sleep(Duration::from_millis(3100));
+        let shown = |all: bool| {
+            let mut curl = Command::new("curl");
+            curl.args(["-sf", &format!("{url}/info/refs?service=git-receive-pack")]);
+            if all {
+                curl.args(["-H", "Strata-Push-Refs: all"]);
+            }
+            let body = String::from_utf8(curl.output().unwrap().stdout).unwrap();
+            let names = ["refs/heads/gone", "refs/heads/main", "refs/heads/stale", "refs/heads/topic", "refs/tags/v1"];
+            names.into_iter().filter(|name| body.contains(&format!(" {name}"))).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(shown(false), "refs/heads/main");
+        assert_eq!(shown(true), "refs/heads/gone refs/heads/main refs/heads/stale refs/heads/topic refs/tags/v1");
+
+        // A branch the push was not shown can be fast-forwarded, and is shown again after.
+        git(&work, &["checkout", "-q", "topic"]);
+        std::fs::write(work.join("a.txt"), "topic\n").unwrap();
+        let ahead = commit_on(&work, 2, "on topic");
+        git(&work, &["push", "-q", "origin", "topic"]);
+        assert_eq!(remote("refs/heads/topic"), ahead);
+        assert_eq!(shown(false), "refs/heads/main refs/heads/topic");
+
+        // Pushing what is already there, unseen, changes nothing.
+        git(&work, &["push", "-q", "origin", "v1", "stale"]);
+        assert_eq!(remote("refs/heads/stale"), first);
+
+        // Replacing one is refused, and the refusal says what to do.
+        git(&work, &["checkout", "-q", "--orphan", "other"]);
+        std::fs::write(work.join("a.txt"), "unrelated\n").unwrap();
+        let unrelated = commit_on(&work, 3, "unrelated");
+        let refused = git_in(&work, &["push", "--force", "origin", "other:refs/heads/stale"]);
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("Strata-Push-Refs"), "{}", String::from_utf8_lossy(&refused.stderr));
+        assert_eq!(remote("refs/heads/stale"), first);
+
+        // Asked for every ref, force and delete work as anywhere else.
+        git(&work, &every(&["push", "-q", "--force", "origin", "other:refs/heads/stale"]));
+        assert_eq!(remote("refs/heads/stale"), unrelated);
+        assert!(!git_in(&work, &["push", "-q", "origin", "--delete", "gone"]).status.success());
+        git(&work, &every(&["push", "-q", "origin", "--delete", "gone"]));
+        assert_eq!(remote("refs/heads/gone"), "");
+    })
+    .await
+    .unwrap();
+}
