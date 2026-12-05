@@ -16,8 +16,9 @@ use crate::auth::Granted;
 use crate::upload_pack::AGENT;
 use crate::{blocking, App, HttpError};
 
-/// Upper bound on the ref-update commands of one push.
-const MAX_COMMANDS: usize = 16 << 20;
+/// Upper bound on the ref-update commands of one push: room for about half a
+/// million new branches, as a mirror of a large repository sends.
+const MAX_COMMANDS: usize = 64 << 20;
 /// Times a push is re-validated when the pool is pruned underneath it.
 const PUSH_ATTEMPTS: usize = 3;
 
@@ -113,20 +114,21 @@ pub(crate) fn valid_ref_name(name: &str) -> bool {
 }
 
 /// Finds where the command list ends (just past its flush packet), or
-/// `None` if `buf` does not hold all of it yet.
-fn commands_end(buf: &[u8]) -> Result<Option<usize>, HttpError> {
-    let mut pos = 0;
+/// `None` if `buf` does not hold all of it yet. `pos` is where the next
+/// packet starts: it carries over between calls as `buf` grows, so the
+/// commands are scanned once however many pieces they arrive in.
+fn commands_end(buf: &[u8], pos: &mut usize) -> Result<Option<usize>, HttpError> {
     loop {
-        let Some(header) = buf.get(pos..pos + 4) else { return Ok(None) };
+        let Some(header) = buf.get(*pos..*pos + 4) else { return Ok(None) };
         let len = std::str::from_utf8(header)
             .ok()
             .and_then(|h| usize::from_str_radix(h, 16).ok())
             .ok_or_else(|| HttpError::bad_request("malformed push request"))?;
         match len {
-            0 => return Ok(Some(pos + 4)),
+            0 => return Ok(Some(*pos + 4)),
             1..=3 => return Err(HttpError::bad_request("malformed push request")),
-            _ if buf.len() < pos + len => return Ok(None),
-            _ => pos += len,
+            _ if buf.len() < *pos + len => return Ok(None),
+            _ => *pos += len,
         }
     }
 }
@@ -180,15 +182,32 @@ pub(crate) async fn spool(app: &App, first: Bytes, mut body: BodyDataStream) -> 
 }
 
 pub(crate) async fn handle(app: &App, granted: &Granted, body: Body) -> Result<Vec<u8>, HttpError> {
+    let result = receive(app, granted, body).await;
+    if let Err(e) = &result {
+        // Server faults are logged where they happen; this is for the pushes
+        // refused before any ref was looked at, which git may report only as
+        // a dropped connection.
+        if e.status.is_client_error() {
+            tracing::info!(repo = granted.repo.as_str(), status = e.status.as_u16(), "push refused: {}", e.message);
+        }
+    }
+    result
+}
+
+async fn receive(app: &App, granted: &Granted, body: Body) -> Result<Vec<u8>, HttpError> {
     let name = granted.repo.as_str();
     let mut body = body.into_data_stream();
     let mut head = BytesMut::new();
+    let mut scanned = 0;
     let end = loop {
-        if let Some(end) = commands_end(&head)? {
+        if let Some(end) = commands_end(&head, &mut scanned)? {
             break end;
         }
         if head.len() > MAX_COMMANDS {
-            return Err(HttpError::bad_request("too many ref updates in one push"));
+            // Read the rest before answering. A client still sending when the
+            // answer comes sees only a dropped connection, not the reason.
+            while let Some(Ok(_)) = body.next().await {}
+            return Err(HttpError::bad_request(format!("too many ref updates in one push (over {} MiB of commands); push the refs in batches", MAX_COMMANDS >> 20)));
         }
         match body.next().await {
             Some(chunk) => head.extend_from_slice(&chunk.map_err(|_| HttpError::bad_request("push was interrupted"))?),
@@ -524,7 +543,27 @@ async fn apply(
 
 #[cfg(test)]
 mod tests {
-    use super::valid_ref_name;
+    use super::{commands_end, valid_ref_name};
+
+    #[test]
+    fn the_command_list_end_is_found_however_it_arrives() {
+        let mut body = Vec::new();
+        for i in 0..1000 {
+            let line = format!("{} {} refs/heads/b{i}\n", "0".repeat(40), "1".repeat(40));
+            strata_git::pktline::write(&mut body, line);
+        }
+        strata_git::pktline::flush(&mut body);
+        let end = body.len();
+        body.extend_from_slice(b"PACK");
+        for piece in [1, 3, 7, 4096, body.len()] {
+            let (mut pos, mut seen, mut found) = (0, 0, None);
+            while found.is_none() && seen < body.len() {
+                seen = (seen + piece).min(body.len());
+                found = commands_end(&body[..seen], &mut pos).ok().expect("well formed");
+            }
+            assert_eq!(found, Some(end), "pieces of {piece} bytes");
+        }
+    }
 
     #[test]
     fn ref_names() {
