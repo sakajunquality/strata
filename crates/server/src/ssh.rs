@@ -532,7 +532,7 @@ async fn receive(app: &App, presented: Presented<'_>, path: &str, input: &mut (i
             }
         }
     };
-    let (report, ()) = tokio::join!(receive_pack::handle(app, &granted, Body::from_stream(ReceiverStream::new(rx))), pump);
+    let (report, ()) = tokio::join!(receive_pack::handle(app, &granted, Body::from_stream(ReceiverStream::new(rx)), false), pump);
     output.write_all(&report?).await?;
     output.flush().await?;
     Ok(())
