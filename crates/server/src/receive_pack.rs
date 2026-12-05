@@ -268,6 +268,12 @@ pub(crate) async fn handle(app: &App, granted: &Granted, body: Body) -> Result<V
 /// The longest a push waits for compaction. After that it goes on anyway:
 /// slow is better than refused.
 const MAX_HOLD: Duration = Duration::from_secs(10);
+/// How soon a held push first looks again whether compaction caught up, and
+/// the longest it waits between looks. Each look reads the repository from
+/// the metadata store, for every push held: a compaction takes seconds at the
+/// least, so looking more often than this only adds load where it hurts.
+const HOLD_FIRST_PAUSE: Duration = Duration::from_millis(50);
+const HOLD_LONGEST_PAUSE: Duration = Duration::from_millis(500);
 
 /// Waits while the pool has more packs than requests should have to go
 /// through, see [`crate::Options::wait_at`]. Leaves `repo` as it is then.
@@ -275,11 +281,11 @@ async fn hold_back(app: &App, scope: &RefScope, repo: &mut RepoState) -> Result<
     let limit = app.options.wait_at;
     let started = tokio::time::Instant::now();
     let deadline = started + MAX_HOLD;
-    let mut pause = Duration::from_millis(5);
+    let mut pause = HOLD_FIRST_PAUSE;
     while limit > 0 && repo.packs.len() >= limit && tokio::time::Instant::now() < deadline {
         app.request_compaction_soon(&repo.name);
-        tokio::time::sleep(pause).await;
-        pause = (pause * 2).min(Duration::from_millis(100));
+        tokio::time::sleep(pause.min(deadline.saturating_duration_since(tokio::time::Instant::now()))).await;
+        pause = (pause * 2).min(HOLD_LONGEST_PAUSE);
         *repo = app.meta.get_repo(&repo.name, scope).await?.ok_or(MetaError::NotFound)?;
     }
     if limit > 0 {
