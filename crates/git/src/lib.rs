@@ -17,6 +17,8 @@ pub mod sha1;
 pub mod sparse;
 pub mod walk;
 
+use std::ops::Range;
+
 use bytes::Bytes;
 
 pub use bitmap::PackBitmaps;
@@ -68,7 +70,19 @@ pub trait ObjectSource {
             _ => Ok(None),
         }
     }
+
+    /// Says that these objects are about to be read, one after another, so
+    /// that a source behind slow storage can fetch what they are made of all
+    /// at once. What it fetched is kept at hand while the handles returned
+    /// are. Only a hint: ids it does not hold are passed over, and reads
+    /// work the same whatever it did. The default does nothing.
+    fn prefetch(&self, _oids: &[Oid]) -> Vec<Prefetched> {
+        Vec::new()
+    }
 }
+
+/// Keeps what a prefetch fetched at hand until it is dropped.
+pub type Prefetched = Box<dyn Send + Sync>;
 
 /// Random access to the bytes of one packfile. Calls may block on I/O.
 pub trait PackData: Send + Sync {
@@ -79,6 +93,15 @@ pub trait PackData: Send + Sync {
     /// for the implementation (typically the end of a cached block). Empty
     /// only at or past the end of the pack.
     fn chunk(&self, offset: u64) -> Result<Bytes>;
+
+    /// Fetches the bytes of `ranges` before they are read, together rather
+    /// than one after another, and keeps them at hand while what it adds to
+    /// `held` is. Returns whether all of them are at hand now: an
+    /// implementation may fetch fewer, or none, to keep within its memory.
+    /// The default fetches nothing.
+    fn prefetch(&self, _ranges: &[Range<u64>], _held: &mut Vec<Prefetched>) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 impl PackData for Bytes {

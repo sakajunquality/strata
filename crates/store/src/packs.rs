@@ -1,14 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use bytes::Bytes;
 use moka::sync::Cache;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, WriteMultipart};
-use strata_git::{CommitGraph, Object, ObjectCache, ObjectKind, PackBitmaps, PackData, PackFile, PackIndex, PackSet};
+use strata_git::{CommitGraph, Object, ObjectCache, ObjectKind, PackBitmaps, PackData, PackFile, PackIndex, PackSet, Prefetched};
 use tokio::runtime::Handle;
 use tokio::sync::OnceCell;
 use tokio_stream::StreamExt;
@@ -40,12 +40,56 @@ const MAX_CACHED_BLOB: usize = 64 << 10;
 /// Parts of one upload in flight at a time.
 const UPLOAD_CONCURRENCY: usize = 4;
 
+/// Blocks fetched at once by a prefetch.
+const PREFETCH_CONCURRENCY: usize = 32;
+
 struct Blocks {
     store: Arc<dyn ObjectStore>,
     runtime: Handle,
     /// Keyed by (pack, block number).
     cache: Cache<(u64, u64), Bytes>,
     block_size: u64,
+    /// Blocks prefetched for reads still to come. The cache may turn a new
+    /// block away, or let it go before it is read, when it is full of blocks
+    /// in use: these are kept apart from it until the reads are done.
+    pinned: Mutex<Pinned>,
+    /// Bytes `pinned` may hold, across everything under way on the node.
+    max_pinned: u64,
+}
+
+#[derive(Default)]
+struct Pinned {
+    /// Each block with how many prefetches hold it.
+    blocks: HashMap<(u64, u64), (Bytes, usize)>,
+    /// Bytes held, and set aside for blocks being fetched.
+    bytes: u64,
+}
+
+impl Blocks {
+    fn pinned(&self) -> std::sync::MutexGuard<'_, Pinned> {
+        self.pinned.lock().expect("no panics while held")
+    }
+}
+
+/// Blocks a prefetch holds at hand, let go when it is dropped.
+struct Pin {
+    blocks: Arc<Blocks>,
+    keys: Vec<(u64, u64)>,
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        let mut pinned = self.blocks.pinned();
+        for key in &self.keys {
+            let Some((bytes, holders)) = pinned.blocks.get_mut(key) else { continue };
+            *holders -= 1;
+            if *holders == 0 {
+                let len = bytes.len() as u64;
+                pinned.blocks.remove(key);
+                pinned.bytes -= len;
+            }
+        }
+    }
 }
 
 /// A pack in object storage, read one block at a time through the cache.
@@ -55,6 +99,13 @@ struct RemotePack {
     size: u64,
     /// Process-unique, for cache keys.
     id: u64,
+}
+
+impl RemotePack {
+    fn block_range(&self, block: u64) -> std::ops::Range<u64> {
+        let start = block * self.blocks.block_size;
+        start..(start + self.blocks.block_size).min(self.size)
+    }
 }
 
 impl PackData for RemotePack {
@@ -70,15 +121,110 @@ impl PackData for RemotePack {
         }
         let blocks = &self.blocks;
         let block = offset / blocks.block_size;
-        let start = block * blocks.block_size;
-        let end = (start + blocks.block_size).min(self.size);
-        let bytes = blocks
-            .cache
-            .try_get_with((self.id, block), || {
-                blocks.runtime.block_on(blocks.store.get_range(&self.path, start..end))
-            })
-            .map_err(|e| strata_git::Error::Io(format!("reading {}: {e}", self.path)))?;
+        let range = self.block_range(block);
+        let start = range.start;
+        let key = (self.id, block);
+        let found = blocks.cache.get(&key).or_else(|| blocks.pinned().blocks.get(&key).map(|(bytes, _)| bytes.clone()));
+        let bytes = match found {
+            Some(bytes) => bytes,
+            None => blocks
+                .cache
+                .try_get_with(key, || blocks.runtime.block_on(blocks.store.get_range(&self.path, range)))
+                .map_err(|e| strata_git::Error::Io(format!("reading {}: {e}", self.path)))?,
+        };
         Ok(bytes.slice((offset - start) as usize..))
+    }
+
+    /// Fetches the blocks the ranges lie in, [`PREFETCH_CONCURRENCY`] at a
+    /// time, in the order given, for as long as the node's room for them
+    /// lasts. Blocks in the cache are only held.
+    fn prefetch(&self, ranges: &[std::ops::Range<u64>], held: &mut Vec<Prefetched>) -> strata_git::Result<bool> {
+        let blocks = &self.blocks;
+        let mut wanted = Vec::new();
+        let mut seen = HashSet::new();
+        for range in ranges.iter().filter(|range| range.start < self.size) {
+            let last = range.end.clamp(range.start + 1, self.size) - 1;
+            wanted.extend((range.start / blocks.block_size..=last / blocks.block_size).filter(|block| seen.insert(*block)));
+        }
+
+        // Hold what is here already, and set room aside for the rest.
+        let mut pin = Pin { blocks: blocks.clone(), keys: Vec::new() };
+        let mut to_fetch = Vec::new();
+        let mut complete = true;
+        {
+            let mut pinned = blocks.pinned();
+            for block in wanted {
+                let key = (self.id, block);
+                if let Some((_, holders)) = pinned.blocks.get_mut(&key) {
+                    *holders += 1;
+                    pin.keys.push(key);
+                    continue;
+                }
+                let range = self.block_range(block);
+                let len = range.end - range.start;
+                if pinned.bytes + len > blocks.max_pinned {
+                    complete = false;
+                    break;
+                }
+                pinned.bytes += len;
+                match blocks.cache.get(&key) {
+                    Some(bytes) => {
+                        pinned.blocks.insert(key, (bytes, 1));
+                        pin.keys.push(key);
+                    }
+                    None => to_fetch.push((block, range)),
+                }
+            }
+        }
+        let set_aside: u64 = to_fetch.iter().map(|(_, range)| range.end - range.start).sum();
+
+        let fetched = blocks.runtime.block_on(async {
+            let mut fetched = Vec::with_capacity(to_fetch.len());
+            let mut pending = to_fetch.into_iter();
+            let mut tasks = tokio::task::JoinSet::new();
+            loop {
+                while tasks.len() < PREFETCH_CONCURRENCY {
+                    let Some((block, range)) = pending.next() else { break };
+                    let (store, path) = (blocks.store.clone(), self.path.clone());
+                    tasks.spawn(async move { store.get_range(&path, range).await.map(|bytes| (block, bytes)) });
+                }
+                match tasks.join_next().await {
+                    None => return Ok(fetched),
+                    Some(Ok(Ok(block))) => fetched.push(block),
+                    Some(Ok(Err(e))) => return Err(e.to_string()),
+                    Some(Err(e)) => return Err(e.to_string()),
+                }
+            }
+        });
+
+        let fetched_blocks = fetched.as_deref().unwrap_or_default();
+        {
+            let mut pinned = blocks.pinned();
+            // The room set aside is given back, and taken again for each
+            // block that came: one that another prefetch got in first with
+            // is held rather than kept twice.
+            pinned.bytes -= set_aside;
+            for (block, bytes) in fetched_blocks {
+                let key = (self.id, *block);
+                match pinned.blocks.get_mut(&key) {
+                    Some((_, holders)) => *holders += 1,
+                    None => {
+                        pinned.bytes += bytes.len() as u64;
+                        pinned.blocks.insert(key, (bytes.clone(), 1));
+                    }
+                }
+                pin.keys.push(key);
+            }
+        }
+        // For later reads too, if the cache will have them.
+        for (block, bytes) in fetched_blocks {
+            blocks.cache.insert((self.id, *block), bytes.clone());
+        }
+        held.push(Box::new(pin));
+        match fetched {
+            Ok(_) => Ok(complete),
+            Err(e) => Err(strata_git::Error::Io(format!("prefetching {}: {e}", self.path))),
+        }
     }
 }
 
@@ -142,7 +288,7 @@ pub struct PackStore {
     /// loading wait for it, rather than each downloading an index that can
     /// run to hundreds of megabytes: what a node that just started, with
     /// nothing loaded, would otherwise do for every request at once.
-    loading: std::sync::Mutex<HashMap<String, Arc<OnceCell<Arc<PackFile>>>>>,
+    loading: Mutex<HashMap<String, Arc<OnceCell<Arc<PackFile>>>>>,
     next_id: AtomicU64,
 }
 
@@ -189,13 +335,17 @@ impl PackStore {
                 runtime: Handle::current(),
                 cache: blocks,
                 block_size: config.block_size.max(1) as u64,
+                pinned: Mutex::default(),
+                // On top of the cache, so that a large push cannot push out
+                // everything else being read, nor take memory without bound.
+                max_pinned: config.block_cache_bytes / 2,
             }),
             objects: Arc::new(Objects(objects)),
             opened: Cache::builder()
                 .max_capacity(config.index_cache_bytes >> 10)
                 .weigher(|_, pack: &Arc<PackFile>| u32::try_from((pack.memory() >> 10) + 1).unwrap_or(u32::MAX))
                 .build(),
-            loading: std::sync::Mutex::new(HashMap::new()),
+            loading: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
         }
     }
@@ -476,9 +626,205 @@ impl PackStore {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
     use object_store::memory::InMemory;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, PutMultipartOptions, PutOptions, PutPayload,
+        PutResult,
+    };
+    use strata_git::pack::{index_pack, PackWriter};
+    use strata_git::{ObjectSource, Oid};
 
     use super::*;
+
+    type Stream<T> = std::pin::Pin<Box<dyn tokio_stream::Stream<Item = object_store::Result<T>> + Send>>;
+
+    /// Object storage in memory that counts its ranged reads, and how many
+    /// of them were under way at once. Each takes a moment, as a real one would.
+    #[derive(Debug, Default)]
+    struct Counting {
+        inner: InMemory,
+        ranges: Mutex<Vec<(Path, std::ops::Range<u64>)>>,
+        in_flight: AtomicUsize,
+        peak: AtomicUsize,
+    }
+
+    impl Counting {
+        fn reads(&self) -> Vec<(Path, std::ops::Range<u64>)> {
+            self.ranges.lock().unwrap().clone()
+        }
+
+        fn forget(&self) {
+            self.ranges.lock().unwrap().clear();
+            self.peak.store(0, Ordering::SeqCst);
+        }
+    }
+
+    impl std::fmt::Display for Counting {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Counting")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Counting {
+        async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+            let Some(object_store::GetRange::Bounded(range)) = options.range.clone().filter(|_| !options.head) else {
+                return self.inner.get_opts(location, options).await;
+            };
+            self.ranges.lock().unwrap().push((location.clone(), range));
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let result = self.inner.get_opts(location, options).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            result
+        }
+
+        fn delete_stream(&self, locations: Stream<Path>) -> Stream<Path> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> Stream<ObjectMeta> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// Bytes that do not compress, different for every seed.
+    fn noise(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    fn blob(data: Vec<u8>) -> Object {
+        Object { kind: ObjectKind::Blob, data: data.into() }
+    }
+
+    fn set_of(objects: &[Object]) -> PackSet {
+        let mut writer = PackWriter::new(Vec::new(), objects.len() as u32).unwrap();
+        for object in objects {
+            writer.add(object.kind, &object.data).unwrap();
+        }
+        let data = Bytes::from(writer.finish().unwrap().out);
+        let index = index_pack(&data, &PackSet::default()).unwrap().index;
+        PackSet::new(vec![Arc::new(PackFile::new(Arc::new(data), index, None).unwrap())])
+    }
+
+    /// A pack of `deltas`, each `(object, base)` with the object in `objects`.
+    fn delta_pack(objects: &PackSet, deltas: &[(Oid, Oid)], whole: &[Object]) -> Bytes {
+        let mut writer = PackWriter::new(Vec::new(), (whole.len() + deltas.len()) as u32).unwrap();
+        for object in whole {
+            writer.add(object.kind, &object.data).unwrap();
+        }
+        for (oid, base) in deltas {
+            assert!(writer.add_new_delta(objects, oid, base).unwrap());
+        }
+        Bytes::from(writer.finish().unwrap().out)
+    }
+
+    /// A pool whose one pack holds `bases` whole and `versions` as deltas
+    /// against them, so that reading a version goes down a chain; and a
+    /// push of `next`, deltas against the versions that the pack is thin on.
+    async fn pool_and_push(packs: &PackStore, count: u64) -> (Vec<Object>, Bytes) {
+        let bases: Vec<Object> = (0..count).map(|i| blob(noise(i, 3000))).collect();
+        let edit = |object: &Object, tag: &[u8]| blob([&object.data[..], tag].concat());
+        let versions: Vec<Object> = bases.iter().map(|base| edit(base, b"version")).collect();
+        let next: Vec<Object> = versions.iter().map(|version| edit(version, b"next")).collect();
+        let everything = set_of(&[bases.clone(), versions.clone(), next.clone()].concat());
+
+        let pairs: Vec<(Oid, Oid)> = versions.iter().zip(&bases).map(|(v, b)| (v.oid(), b.oid())).collect();
+        let stored = delta_pack(&everything, &pairs, &bases);
+        let indexed = index_pack(&stored, &PackSet::default()).unwrap();
+        packs.put_pack("pool", "base", Arc::new(stored), indexed.index, indexed.graph).await.unwrap();
+
+        let pairs: Vec<(Oid, Oid)> = next.iter().zip(&versions).map(|(n, v)| (n.oid(), v.oid())).collect();
+        (next, delta_pack(&everything, &pairs, &[]))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bases_of_a_thin_pack_are_fetched_together() {
+        let store = Arc::new(Counting::default());
+        // Small blocks, so that each object lies across several.
+        let config = CacheConfig { block_size: 1024, ..CacheConfig::default() };
+        let packs = PackStore::new(store.clone(), config);
+        let (next, thin) = pool_and_push(&packs, 40).await;
+        // Opened afresh, as by a node that has read nothing of the pool yet.
+        let packs = PackStore::new(store.clone(), CacheConfig { block_size: 1024, ..CacheConfig::default() });
+        let existing = packs.open("pool", &["base".to_string()]).await.unwrap();
+        store.forget();
+
+        let indexed = tokio::task::spawn_blocking(move || {
+            let indexed = index_pack(&thin, &existing).unwrap();
+            let data = indexed.data(Arc::new(thin));
+            PackSet::new(vec![Arc::new(PackFile::new(data, indexed.index, None).unwrap())])
+        })
+        .await
+        .unwrap();
+        for object in &next {
+            assert_eq!(indexed.get(&object.oid()).unwrap().unwrap().data, object.data);
+        }
+
+        let reads = store.reads();
+        assert!(!reads.is_empty());
+        // Every block was read once, in a few rounds rather than one by one.
+        let distinct: HashSet<_> = reads.iter().cloned().collect();
+        assert_eq!(distinct.len(), reads.len(), "a block was read twice");
+        assert!(store.peak.load(Ordering::SeqCst) > 8, "reads were not concurrent");
+        // And nothing stays held once the push is indexed.
+        let pinned = packs.blocks.pinned();
+        assert!(pinned.blocks.is_empty());
+        assert_eq!(pinned.bytes, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_thin_pack_too_large_to_prefetch_is_read_as_before() {
+        let store = Arc::new(Counting::default());
+        // Room to hold a few blocks at most: the rest is read one at a time.
+        let config = CacheConfig { block_size: 1024, block_cache_bytes: 8 << 10, ..CacheConfig::default() };
+        let packs = PackStore::new(store.clone(), config.clone());
+        let (next, thin) = pool_and_push(&packs, 40).await;
+        let packs = PackStore::new(store.clone(), config);
+        let existing = packs.open("pool", &["base".to_string()]).await.unwrap();
+
+        let indexed = tokio::task::spawn_blocking(move || {
+            let indexed = index_pack(&thin, &existing).unwrap();
+            let data = indexed.data(Arc::new(thin));
+            PackSet::new(vec![Arc::new(PackFile::new(data, indexed.index, None).unwrap())])
+        })
+        .await
+        .unwrap();
+        for object in &next {
+            assert_eq!(indexed.get(&object.oid()).unwrap().unwrap().data, object.data);
+        }
+        let pinned = packs.blocks.pinned();
+        assert!(pinned.blocks.is_empty());
+        assert_eq!(pinned.bytes, 0);
+    }
 
     #[tokio::test]
     async fn a_pack_is_stored_only_with_both_its_data_and_its_index() {
