@@ -167,10 +167,15 @@ async fn run() -> anyhow::Result<()> {
     let args = Args::parse();
     if let Some(url) = &args.public_url {
         // Clients are sent to it for large files and bundles.
-        let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
-        let host = rest.map(|rest| rest.split('/').next().unwrap_or_default());
+        let parsed = url::Url::parse(url).ok();
         anyhow::ensure!(
-            host.is_some_and(|host| !host.is_empty()) && !url.contains(['?', '#']),
+            parsed.is_some_and(|parsed| {
+                matches!(parsed.scheme(), "http" | "https")
+                    && parsed.host_str().is_some_and(|host| !host.is_empty())
+                    && parsed.query().is_none()
+                    && parsed.fragment().is_none()
+                    && parsed.username().is_empty()
+            }),
             "--public-url must be an http(s) URL with a host and no query, such as https://git.example.com"
         );
     }
