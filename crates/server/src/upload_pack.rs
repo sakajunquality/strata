@@ -344,15 +344,18 @@ impl Planning {
     }
 
     /// Works out a shallow fetch's boundary, timed with the rest of the plan
-    /// (it cannot be stopped part way). A fetch that does not deepen has
-    /// nothing to walk, and nothing is timed for it: a round of negotiation
-    /// plans nothing.
+    /// and stopped, like it, when the client goes away. Nothing goes out
+    /// meanwhile: the boundary comes before the pack, where an empty packet
+    /// would not be one of band 1. A fetch that does not deepen has nothing
+    /// to walk, and nothing is timed for it: a round of negotiation plans
+    /// nothing.
     fn shallow(&mut self, packs: &PackSet, fetch: &Fetch) -> Result<ShallowPlan, Error> {
         if !fetch.shallow.deepens() {
             return walk::plan_shallow(packs, &fetch.wants, &fetch.shallow);
         }
         let started = Instant::now();
-        let plan = walk::plan_shallow(packs, &fetch.wants, &fetch.shallow);
+        let tx = &self.tx;
+        let plan = walk::plan_shallow_until(packs, &fetch.wants, &fetch.shallow, &|| tx.is_closed());
         self.add(started.elapsed());
         plan
     }

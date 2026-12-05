@@ -18,7 +18,7 @@ use object_store::{
     UploadPart,
 };
 use prometheus::{Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry, TextEncoder};
-use strata_store::{Event, Garbage, MetaError, MetaStore, RefScope, RepoState, Txn};
+use strata_store::{Event, Garbage, Lease, MetaError, MetaStore, RefScope, RepoState, Txn};
 use tokio_stream::StreamExt;
 
 /// From a ref lookup to a large clone or compaction.
@@ -302,6 +302,10 @@ impl MetaStore for MeteredMeta {
         let started = Instant::now();
         self.done("list_events", started, self.inner.list_events(after, limit).await)
     }
+    async fn recent_repos(&self, limit: usize) -> Result<Vec<String>, MetaError> {
+        let started = Instant::now();
+        self.done("recent_repos", started, self.inner.recent_repos(limit).await)
+    }
     async fn purge_events(&self, created_before: i64) -> Result<(), MetaError> {
         let started = Instant::now();
         self.done("purge_events", started, self.inner.purge_events(created_before).await)
@@ -321,6 +325,10 @@ impl MetaStore for MeteredMeta {
     async fn release_lease(&self, key: &str, holder: &str) -> Result<(), MetaError> {
         let started = Instant::now();
         self.done("release_lease", started, self.inner.release_lease(key, holder).await)
+    }
+    async fn list_leases(&self, prefix: &str) -> Result<Vec<Lease>, MetaError> {
+        let started = Instant::now();
+        self.done("list_leases", started, self.inner.list_leases(prefix).await)
     }
 }
 

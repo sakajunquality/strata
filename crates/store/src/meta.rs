@@ -112,6 +112,15 @@ pub struct Event {
     pub payload: String,
 }
 
+/// An unexpired maintenance claim, see [`MetaStore::try_lease`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lease {
+    pub key: String,
+    pub holder: String,
+    /// Unix seconds.
+    pub expires_at: i64,
+}
+
 /// A pack no manifest refers to any more.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Garbage {
@@ -152,6 +161,10 @@ pub trait MetaStore: Send + Sync {
     /// that was already returned, so a reader that remembers the last cursor
     /// it saw misses nothing.
     async fn list_events(&self, after: Option<&str>, limit: usize) -> Result<Vec<Event>, MetaError>;
+    /// Up to `limit` repositories named in the latest [`RECENT_EVENTS`]
+    /// events of the feed, the one named last first: those busy lately,
+    /// without reading the events themselves, nor the whole feed.
+    async fn recent_repos(&self, limit: usize) -> Result<Vec<String>, MetaError>;
     /// Drops events created before `created_before` (Unix seconds).
     async fn purge_events(&self, created_before: i64) -> Result<(), MetaError>;
 
@@ -165,6 +178,9 @@ pub trait MetaStore: Send + Sync {
     /// maintenance at a time; correctness never depends on it.
     async fn try_lease(&self, key: &str, holder: &str, ttl_secs: i64) -> Result<bool, MetaError>;
     async fn release_lease(&self, key: &str, holder: &str) -> Result<(), MetaError>;
+    /// The unexpired leases whose keys start with `prefix`, by key: what
+    /// maintenance is under way, for whoever wants to wait for it to end.
+    async fn list_leases(&self, prefix: &str) -> Result<Vec<Lease>, MetaError>;
 }
 
 /// What a set of ref updates leaves behind: per ref, its final value. A ref
@@ -172,6 +188,9 @@ pub trait MetaStore: Send + Sync {
 pub(crate) fn final_refs(updates: &[RefUpdate]) -> BTreeMap<&str, Option<Oid>> {
     updates.iter().map(|u| (u.name.as_str(), u.new)).collect()
 }
+
+/// How far back [`MetaStore::recent_repos`] looks.
+pub const RECENT_EVENTS: usize = 10_000;
 
 pub(crate) fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
@@ -292,6 +311,20 @@ impl MetaStore for MemoryMetaStore {
         Ok(events.iter().filter(|(id, _)| *id > after).take(limit).map(|(_, event)| event.clone()).collect())
     }
 
+    async fn recent_repos(&self, limit: usize) -> Result<Vec<String>, MetaError> {
+        let events = self.events.lock().unwrap();
+        let mut repos: Vec<String> = Vec::new();
+        for (_, event) in events.iter().rev().take(RECENT_EVENTS) {
+            if repos.len() == limit {
+                break;
+            }
+            if !repos.contains(&event.repo) {
+                repos.push(event.repo.clone());
+            }
+        }
+        Ok(repos)
+    }
+
     async fn purge_events(&self, created_before: i64) -> Result<(), MetaError> {
         self.events.lock().unwrap().retain(|(_, event)| event.created_at >= created_before);
         Ok(())
@@ -322,6 +355,20 @@ impl MetaStore for MemoryMetaStore {
             leases.remove(key);
         }
         Ok(())
+    }
+
+    async fn list_leases(&self, prefix: &str) -> Result<Vec<Lease>, MetaError> {
+        let now = unix_now();
+        let mut found: Vec<Lease> = self
+            .leases
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(key, (_, expires_at))| key.starts_with(prefix) && *expires_at > now)
+            .map(|(key, (holder, expires_at))| Lease { key: key.clone(), holder: holder.clone(), expires_at: *expires_at })
+            .collect();
+        found.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(found)
     }
 }
 

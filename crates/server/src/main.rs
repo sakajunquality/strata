@@ -8,7 +8,7 @@ use clap::{Parser, ValueEnum};
 use object_store::local::LocalFileSystem;
 use object_store::prefix::PrefixStore;
 use object_store::ObjectStore;
-use strata_server::{host_key, router, serve_ssh, spawn_background, App, Metrics, Options, Role};
+use strata_server::{host_key, router, serve_ssh, spawn_background, warm, App, Metrics, Options, Role};
 use strata_store::{open_meta, CacheConfig, PackStore};
 
 #[derive(Parser)]
@@ -116,6 +116,14 @@ struct Args {
     /// background work, for nodes that serve [maintain].
     #[arg(long, env = "STRATA_ROLE", value_enum, default_value_t = RoleArg::All)]
     role: RoleArg,
+    /// Before listening, load the pack indexes of this many repositories,
+    /// those pushed to last first, so that the first requests after a start
+    /// do not wait for them. Not on a node with --role maintain.
+    #[arg(long, env = "STRATA_WARM_REPOS", default_value_t = 16)]
+    warm_repos: usize,
+    /// Seconds to spend on --warm-repos at most before listening anyway.
+    #[arg(long, env = "STRATA_WARM_SECS", default_value_t = 30)]
+    warm_secs: u64,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -217,15 +225,6 @@ async fn run() -> anyhow::Result<()> {
     let wait = |mut stopped: tokio::sync::watch::Receiver<bool>| async move {
         let _ = stopped.wait_for(|stop| *stop).await;
     };
-    let ssh = match args.ssh_listen {
-        None => None,
-        Some(address) => {
-            let key = host_key(&args.ssh_host_key.unwrap_or_else(|| args.data_dir.join("ssh_host_key")))?;
-            let listener = tokio::net::TcpListener::bind(address).await.with_context(|| format!("listening for SSH on {address}"))?;
-            tracing::info!("listening on ssh://{}", listener.local_addr()?);
-            Some(tokio::spawn(serve_ssh(app.clone(), listener, key, wait(stopped.clone()))))
-        }
-    };
     let stopper = app.clone();
     let stopped_maintenance = tokio::spawn(async move {
         stop_signal().await;
@@ -235,6 +234,23 @@ async fn run() -> anyhow::Result<()> {
         stopper.stop_maintenance().await;
     });
 
+    // Before listening, on either protocol: a platform sends traffic to a node once it listens.
+    if app.options.role != Role::Maintain {
+        // Told to stop meanwhile: stop, rather than finish loading for nothing.
+        tokio::select! {
+            _ = warm(&app, args.warm_repos, Duration::from_secs(args.warm_secs)) => {}
+            _ = wait(stopped.clone()) => {}
+        }
+    }
+    let ssh = match args.ssh_listen {
+        None => None,
+        Some(address) => {
+            let key = host_key(&args.ssh_host_key.unwrap_or_else(|| args.data_dir.join("ssh_host_key")))?;
+            let listener = tokio::net::TcpListener::bind(address).await.with_context(|| format!("listening for SSH on {address}"))?;
+            tracing::info!("listening on ssh://{}", listener.local_addr()?);
+            Some(tokio::spawn(serve_ssh(app.clone(), listener, key, wait(stopped.clone()))))
+        }
+    };
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     tracing::info!("listening on http://{}", listener.local_addr()?);
     axum::serve(listener, router(app)).with_graceful_shutdown(wait(stopped)).await?;

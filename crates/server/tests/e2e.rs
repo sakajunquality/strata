@@ -2057,3 +2057,30 @@ async fn unreachable_objects_and_stray_packs_are_removed() {
     .await
     .unwrap();
 }
+
+/// A rolling update can see a compaction under way on another node, and wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn maintenance_under_way_on_any_node_is_listed() {
+    let options = Options { compact_at: usize::MAX, admin_token: Some("root-secret".into()), ..Options::default() };
+    let (base, app) = start_with(options).await;
+    let url = format!("{base}/api/maintenance");
+    let get = move |url: String, token: Option<&'static str>| tokio::task::spawn_blocking(move || api("GET", &url, token));
+
+    let (status, _) = get(url.clone(), None).await.unwrap();
+    assert_eq!(status, 401);
+    let (status, idle) = get(url.clone(), Some("root-secret")).await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(json(&idle), serde_json::json!({"compacting": []}));
+
+    // What a compaction on another node holds.
+    assert!(app.meta.try_lease("compact/acme/big", "another node", 120).await.unwrap());
+    let (_, busy) = get(url.clone(), Some("root-secret")).await.unwrap();
+    let busy = json(&busy);
+    assert_eq!(busy["compacting"][0]["repo"], "acme/big");
+    assert_eq!(busy["compacting"][0]["holder"], "another node");
+    assert!(busy["compacting"][0]["expires_in"].as_i64().unwrap() > 0);
+
+    app.meta.release_lease("compact/acme/big", "another node").await.unwrap();
+    let (_, idle) = get(url, Some("root-secret")).await.unwrap();
+    assert_eq!(json(&idle)["compacting"], serde_json::json!([]));
+}

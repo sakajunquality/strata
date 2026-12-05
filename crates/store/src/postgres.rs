@@ -14,7 +14,7 @@ use strata_git::Oid;
 use tokio_postgres::IsolationLevel;
 
 use crate::meta::{
-    final_refs, new_repo, prefix_end, unix_now, Event, Garbage, MetaError, MetaStore, RefScope, RepoState, Txn,
+    final_refs, new_repo, prefix_end, unix_now, Event, Garbage, Lease, MetaError, MetaStore, RefScope, RepoState, Txn,
 };
 
 /// Run under an advisory lock, so that nodes starting together do not trip
@@ -395,6 +395,26 @@ impl MetaStore for PostgresMetaStore {
             .collect())
     }
 
+    async fn recent_repos(&self, limit: usize) -> Result<Vec<String>, MetaError> {
+        let rows = self
+            .pool
+            .get()
+            .await?
+            .query(
+                // In the feed's order, by transaction then row, as list_events
+                // reads it; the latest events only, read along its index.
+                "SELECT repo FROM (
+                   SELECT DISTINCT ON (repo) repo, xid, id
+                   FROM (SELECT repo, xid, id FROM events ORDER BY xid DESC, id DESC LIMIT $2) recent
+                   ORDER BY repo, xid DESC, id DESC
+                 ) latest
+                 ORDER BY xid DESC, id DESC LIMIT $1",
+                &[&(limit as i64), &(crate::meta::RECENT_EVENTS as i64)],
+            )
+            .await?;
+        Ok(rows.iter().map(|r| r.get(0)).collect())
+    }
+
     async fn purge_events(&self, created_before: i64) -> Result<(), MetaError> {
         self.pool.get().await?.execute("DELETE FROM events WHERE created_at < $1", &[&created_before]).await?;
         Ok(())
@@ -458,6 +478,20 @@ impl MetaStore for PostgresMetaStore {
             )
             .await?;
         Ok(())
+    }
+
+    async fn list_leases(&self, prefix: &str) -> Result<Vec<Lease>, MetaError> {
+        let rows = self
+            .pool
+            .get()
+            .await?
+            .query("SELECT key, holder, expires_at FROM leases WHERE expires_at > $1 ORDER BY key", &[&unix_now()])
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| Lease { key: r.get(0), holder: r.get(1), expires_at: r.get(2) })
+            .filter(|lease| lease.key.starts_with(prefix))
+            .collect())
     }
 }
 

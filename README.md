@@ -30,13 +30,21 @@ stored compressed entries and deltas as they are, and are computed by
 comparing trees path by path, so the cost of an incremental fetch follows the
 size of the change rather than of the repository. Where the client has the
 previous version of a changed file, only a delta against it is sent.
+A push that leaves out the bases of its deltas (a thin pack) has the blocks
+those bases are read from fetched together, a level of delta chains at a
+time, while the rest of the pack is indexed; they are held apart from the
+cache until the push is indexed, up to half the size of the cache across
+the node, beyond which they are read one at a time.
 
 Working out what a fetch must send is where it spends its CPU, on up to eight
 threads. At most `--max-fetch-plans` fetches (the number of CPUs by default)
 are planned at once; the others wait for a slot, for up to
 `--fetch-queue-secs` (two minutes), and are refused with 503 after that.
 Writing the pack out goes at the pace the client reads and is not limited.
-A plan whose client has hung up stops there, and while one runs the client
+A fetch whose client has hung up, over HTTP or SSH, leaves the queue or stops
+its plan there, the shallow boundary's walk included. (Over SSH, a fetch's client
+that sends more unread than the largest request, 16 MiB, is taken to have gone.) While the pack is
+planned (after that walk, which comes before anything can be sent), the client
 gets an empty packet every five seconds, as from git's own
 `uploadpack.keepAlive`, so that nothing in between takes it for dead.
 
@@ -297,6 +305,7 @@ CI triggers and audit logs are built from this, with whatever retries they need.
 | `POST /api/repos/<id>/merge` | Merge a revision into a branch: as a merge commit, squashed into one commit, or rebased. |
 | `POST /api/repos/<id>/import` | Take in a bundle: its objects, and every ref in it. |
 | `GET /api/events` | The feed above. |
+| `GET /api/maintenance` | What maintenance is under way on any node: `{"compacting": [{"repo", "holder", "expires_in"}]}`. A rolling update of maintenance nodes can wait for `compacting` to empty, so that a long compaction is not stopped and started over. It is a snapshot: a compaction may start just after it, and stopping the node then loses only the work just begun. |
 | `GET /healthz` | Liveness, without credentials. |
 | `GET /readyz` | Readiness, without credentials: 503 while the metadata store cannot be reached. |
 | `GET /metrics` | What the node counts and times, for Prometheus. See below. |
@@ -475,7 +484,7 @@ row stayed locked for seven trips to the database: 240 a second).
 - **Large files are never collected.** One that no commit points at any more stays until its repository is deleted. There are no locks, no quota, and no transfer but the basic one. Tested with git-lfs 3.5 over HTTP and over SSH, with files of a few megabytes.
 - **SHA-256 repositories.**
 - **Pruned objects are gone at once.** There is no window in which a force-pushed-away commit can still be fetched by id after the next full compaction.
-- **Indexing a push takes memory in proportion to its objects**: about 180 bytes for each (72 MiB for the 412k objects of git's repository, where the whole server peaked at 142 MiB over that push), for the table of entries, the ids they point at and the index being built. On top come the objects whose deltas are being resolved, up to 64 MiB on each of up to eight threads; beyond that they are dropped and read again when needed. A single object larger than that is still held whole, together with the version made from it. Not measured beyond 412k objects. The spool file needs local disk the size of the push, and is mapped into memory: it counts as the process's memory wherever mapped files do, though the kernel can drop its pages at any time.
+- **Indexing a push takes memory in proportion to its objects**: about 180 bytes for each (72 MiB for the 412k objects of git's repository, where the whole server peaked at 142 MiB over that push), for the table of entries, the ids they point at and the index being built. On top come the objects whose deltas are being resolved, up to 64 MiB on each of up to eight threads; beyond that they are dropped and read again when needed. A single object larger than that is still held whole, together with the version made from it. Not measured beyond 412k objects. The spool file needs local disk the size of the push, and is mapped into memory: it counts as the process's memory wherever mapped files do, though the kernel can drop its pages at any time. Where the temp directory is itself held in memory, as on some container platforms, every push in flight costs its whole size in memory there: point `--scratch-dir` at a mounted disk.
 - **Compaction computes deltas only for files changed since the last full merge**, against their previous version. It does not search for better bases; with packs that come from git, which already hold good deltas, nothing was lost by that in the measurement above.
 - **The pre-receive hook sees the commits a push brings, but not their files.** Rules about file sizes or secrets need a way to read a push before it commits.
 - **The event feed covers pushes, merges and imports only.** Repositories created, deleted or compacted are the application's own actions and are not echoed back. An import is told as one event without its refs: the application reads them afterwards.

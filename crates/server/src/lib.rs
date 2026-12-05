@@ -4,7 +4,7 @@
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::State;
@@ -26,11 +26,13 @@ mod metrics;
 mod receive_pack;
 mod ssh;
 mod upload_pack;
+mod warm;
 
 use auth::Access;
 pub use compaction::{compact, requeue_crowded, spawn_background, sweep, sweep_orphans, wants_compaction, CompactionReport};
 pub use metrics::Metrics;
 pub use ssh::{host_key, serve_ssh};
+pub use warm::warm;
 
 /// Fetch requests are negotiation only; anything larger is not a git client.
 const MAX_FETCH_REQUEST: usize = 16 << 20;
@@ -197,6 +199,21 @@ impl App {
     }
 }
 
+/// What maintenance is under way, on any node: the repositories being
+/// compacted (or imported into, which holds off compaction). Sweeps are not
+/// listed: their claim is kept between them, and stopping one loses nothing.
+/// For a rolling update to wait on, so that it does not stop a node in the
+/// middle of a long compaction, which would have to start over elsewhere.
+async fn maintenance(app: &App) -> Result<Response, HttpError> {
+    let leases = app.meta.list_leases("compact/").await?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let compacting: Vec<_> = leases
+        .iter()
+        .filter_map(|lease| Some(serde_json::json!({"repo": lease.key.strip_prefix("compact/")?, "holder": lease.holder, "expires_in": lease.expires_at - now})))
+        .collect();
+    Ok(axum::Json(serde_json::json!({"compacting": compacting})).into_response())
+}
+
 pub fn router(app: Arc<App>) -> Router {
     Router::new().fallback(handle).with_state(app)
 }
@@ -296,6 +313,13 @@ async fn route(app: &App, method: Method, uri: &Uri, headers: &HeaderMap, body: 
             return Err(method_not_allowed());
         }
         return events(app, uri.query().unwrap_or("")).await;
+    }
+    if path == "api/maintenance" {
+        auth::authorize_admin(app, headers)?;
+        if method != Method::GET {
+            return Err(method_not_allowed());
+        }
+        return maintenance(app).await;
     }
     if let Some(rest) = path.strip_prefix("api/repos/") {
         auth::authorize_admin(app, headers)?;

@@ -1,6 +1,6 @@
 //! Packfile reading, writing, and indexing of packs received from clients.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -15,7 +15,7 @@ use crate::bitset::BitSet;
 use crate::graph::CommitGraph;
 use crate::idx::{IdxEntry, PackIndex};
 use crate::object::{commit_info, object_id, parse_tag, parse_tree, CommitInfo};
-use crate::{corrupt, delta, Error, Object, ObjectCache, ObjectKind, ObjectSource, Oid, PackData, Result};
+use crate::{corrupt, delta, Error, Object, ObjectCache, ObjectKind, ObjectSource, Oid, PackData, Prefetched, Result};
 
 const HEADER_LEN: u64 = 12;
 const TRAILER_LEN: u64 = 20;
@@ -376,27 +376,21 @@ impl<W: Write> PackWriter<W> {
     /// The caller must make sure the receiver can resolve the delta: `base`
     /// has to be available to it, and must not itself depend on `oid`.
     pub fn add_new_delta(&mut self, packs: &PackSet, oid: &Oid, base: &Oid) -> Result<bool> {
-        let Some(base_object) = packs.get(base)? else { return Ok(false) };
-        let target = packs.get(oid)?.ok_or(Error::Missing(*oid))?;
-        if base_object.kind != target.kind
-            || base_object.data.is_empty()
-            || base_object.data.len() > MAX_DELTA_INPUT
-            || target.data.len() > MAX_DELTA_INPUT
-        {
-            return Ok(false);
+        match new_delta_entry(packs, oid, base)? {
+            Some(entry) => {
+                self.add_prepared(oid, &entry)?;
+                Ok(true)
+            }
+            None => Ok(false),
         }
-        let delta = delta::encode(&base_object.data, &target.data);
-        if delta.len() >= target.data.len() / 2 {
-            return Ok(false);
-        }
-        let mut entry = Vec::new();
-        write_entry_header(&mut entry, REF_DELTA, delta.len());
-        entry.extend_from_slice(base.as_bytes());
-        deflate_into(&mut entry, &delta);
+    }
+
+    /// Adds an entry made by [`new_delta_entry`], perhaps on another thread.
+    pub fn add_prepared(&mut self, oid: &Oid, entry: &[u8]) -> Result<()> {
         self.begin_entry();
-        self.put(&entry)?;
+        self.put(entry)?;
         self.end_entry(oid);
-        Ok(true)
+        Ok(())
     }
 
     fn copy(&mut self, pack: &PackFile, from: u64, to: u64) -> Result<()> {
@@ -428,6 +422,33 @@ impl<W: Write> PackWriter<W> {
             entries: self.entries.unwrap_or_default(),
         })
     }
+}
+
+/// The pack entry storing `oid` as a newly computed delta against `base`, or
+/// `None` when that is not worthwhile. Reads and computes only, so entries
+/// for many objects can be made on several threads and written in order.
+///
+/// The caller must make sure the receiver can resolve the delta, as for
+/// [`PackWriter::add_new_delta`].
+pub fn new_delta_entry(packs: &PackSet, oid: &Oid, base: &Oid) -> Result<Option<Vec<u8>>> {
+    let Some(base_object) = packs.get(base)? else { return Ok(None) };
+    let target = packs.get(oid)?.ok_or(Error::Missing(*oid))?;
+    if base_object.kind != target.kind
+        || base_object.data.is_empty()
+        || base_object.data.len() > MAX_DELTA_INPUT
+        || target.data.len() > MAX_DELTA_INPUT
+    {
+        return Ok(None);
+    }
+    let delta = delta::encode(&base_object.data, &target.data);
+    if delta.len() >= target.data.len() / 2 {
+        return Ok(None);
+    }
+    let mut entry = Vec::new();
+    write_entry_header(&mut entry, REF_DELTA, delta.len());
+    entry.extend_from_slice(base.as_bytes());
+    deflate_into(&mut entry, &delta);
+    Ok(Some(entry))
 }
 
 static NEXT_PACK_ID: AtomicU64 = AtomicU64::new(0);
@@ -646,6 +667,51 @@ impl PackSet {
         self.packs.iter().find_map(|pack| Some((&**pack, pack.index.find(oid)?)))
     }
 
+    /// Like [`PackSet::locate`], with the pack by its position.
+    fn position(&self, oid: &Oid) -> Option<(usize, u64)> {
+        self.packs.iter().enumerate().find_map(|(number, pack)| Some((number, pack.index.find(oid)?)))
+    }
+
+    /// Fetches the entries that reading `oids` will go through, a level of
+    /// delta chains at a time: each object's own entry first, then the bases
+    /// those turn out to be deltas against, and so on. Each level is fetched
+    /// all at once, so that reading many objects costs as many round trips
+    /// as the longest chain, not as many as there are entries. Stops where a
+    /// pack fetches less than it was asked for: what is left is read as
+    /// usual, an entry at a time.
+    fn prefetch_into(&self, oids: &[Oid], held: &mut Vec<Prefetched>) -> Result<()> {
+        let mut seen = HashSet::new();
+        let mut level: Vec<(usize, u64)> = oids.iter().filter_map(|oid| self.position(oid)).filter(|at| seen.insert(*at)).collect();
+        for _ in 0..PREFETCH_DEPTH {
+            // An object read before needs nothing below it read again.
+            level.retain(|(number, offset)| self.packs[*number].cached(*offset).is_none());
+            if level.is_empty() {
+                break;
+            }
+            level.sort_unstable();
+            for entries in level.chunk_by(|a, b| a.0 == b.0) {
+                let pack = &self.packs[entries[0].0];
+                let ranges = entries.iter().map(|(_, offset)| Ok(*offset..pack.entry_end(*offset)?)).collect::<Result<Vec<_>>>()?;
+                if !pack.data.prefetch(&ranges, held)? {
+                    return Ok(());
+                }
+            }
+            let mut next = Vec::new();
+            for &(number, offset) in &level {
+                let pack = &self.packs[number];
+                let base = match entry_header_at(&*pack.data, offset)?.0.kind {
+                    EntryKind::Full(_) => None,
+                    EntryKind::OfsDelta(base) => Some((number, base)),
+                    // Looked for the way `read_at` does: in this pack, then in the set.
+                    EntryKind::RefDelta(base) => pack.index.find(&base).map(|at| (number, at)).or_else(|| self.position(&base)),
+                };
+                next.extend(base.filter(|at| seen.insert(*at)));
+            }
+            level = next;
+        }
+        Ok(())
+    }
+
     /// The object `oid` is stored as a delta against, if it is stored as one.
     pub fn stored_base(&self, oid: &Oid) -> Result<Option<Oid>> {
         let Some((pack, offset)) = self.locate(oid) else { return Ok(None) };
@@ -721,7 +787,18 @@ impl ObjectSource for PackSet {
             _ => Ok(None),
         }
     }
+
+    fn prefetch(&self, oids: &[Oid]) -> Vec<Prefetched> {
+        let mut held = Vec::new();
+        // A hint only: whatever went wrong here, reading meets it again and says.
+        let _ = self.prefetch_into(oids, &mut held);
+        held
+    }
 }
+
+/// Levels of delta chains a prefetch follows down. Clients build chains of
+/// at most 50 by default, and compaction keeps the deltas it is given.
+const PREFETCH_DEPTH: usize = 64;
 
 /// The outcome of validating a received pack.
 pub struct IndexedPack {
@@ -1099,13 +1176,13 @@ const RESOLVE_BUDGET: usize = 64 << 20;
 /// The pack is read through [`PackData`], so it can sit in a spool file. Whole
 /// objects are checksummed as they stream past; only delta bases and the
 /// objects built from them are held in memory, one delta family at a time.
-pub fn index_pack(data: &dyn PackData, existing: &dyn ObjectSource) -> Result<IndexedPack> {
+pub fn index_pack(data: &dyn PackData, existing: &(dyn ObjectSource + Sync)) -> Result<IndexedPack> {
     index_pack_within(data, existing, RESOLVE_BUDGET)
 }
 
 /// [`index_pack`], with each thread holding on to at most `budget` bytes of
 /// objects whose deltas it is resolving.
-fn index_pack_within(data: &dyn PackData, existing: &dyn ObjectSource, budget: usize) -> Result<IndexedPack> {
+fn index_pack_within(data: &dyn PackData, existing: &(dyn ObjectSource + Sync), budget: usize) -> Result<IndexedPack> {
     if data.size() < HEADER_LEN + TRAILER_LEN {
         return Err(corrupt("not a packfile"));
     }
@@ -1195,9 +1272,21 @@ fn index_pack_within(data: &dyn PackData, existing: &dyn ObjectSource, budget: u
         return Err(corrupt("pack checksum mismatch"));
     }
 
+    // Ref-deltas: git sends those against the objects it left out, and names
+    // bases in the pack by offset, so these are mostly what the pack is thin
+    // on. Each is read from `existing` after pass 2, one after another:
+    // behind object storage, a round trip or more each. Have them fetched
+    // together meanwhile, and kept at hand until they have been read.
+    let thin: Vec<Oid> = resolver.ref_waiting.get_mut().expect("no panics while held").keys().copied().collect();
+
     // Pass 2: resolve deltas outward from every whole object something depends on.
     resolver.ofs_deltas.sort_unstable();
-    noted.commits.extend(resolver.resolve_all(&references)?);
+    let (resolved, prefetched) = std::thread::scope(|scope| {
+        let prefetch = (!thin.is_empty()).then(|| scope.spawn(|| existing.prefetch(&thin)));
+        let resolved = resolver.resolve_all(&references);
+        (resolved, prefetch.and_then(|prefetch| prefetch.join().ok()).unwrap_or_default())
+    });
+    noted.commits.extend(resolved?);
 
     // Whatever is still waiting has its base outside the pack.
     let mut thin_bases = Vec::new();
@@ -1208,6 +1297,7 @@ fn index_pack_within(data: &dyn PackData, existing: &dyn ObjectSource, budget: u
         thin_bases.push((base, object.clone()));
         resolver.resolve_from(None, object, &mut noted)?;
     }
+    drop(prefetched);
 
     let mut entries = Vec::with_capacity(count + thin_bases.len());
     for raw in &resolver.raws {
