@@ -161,8 +161,9 @@ pub trait MetaStore: Send + Sync {
     /// that was already returned, so a reader that remembers the last cursor
     /// it saw misses nothing.
     async fn list_events(&self, after: Option<&str>, limit: usize) -> Result<Vec<Event>, MetaError>;
-    /// Up to `limit` repositories named in the event feed, the one named
-    /// last first: those busy lately, without reading the events themselves.
+    /// Up to `limit` repositories named in the latest [`RECENT_EVENTS`]
+    /// events of the feed, the one named last first: those busy lately,
+    /// without reading the events themselves, nor the whole feed.
     async fn recent_repos(&self, limit: usize) -> Result<Vec<String>, MetaError>;
     /// Drops events created before `created_before` (Unix seconds).
     async fn purge_events(&self, created_before: i64) -> Result<(), MetaError>;
@@ -187,6 +188,9 @@ pub trait MetaStore: Send + Sync {
 pub(crate) fn final_refs(updates: &[RefUpdate]) -> BTreeMap<&str, Option<Oid>> {
     updates.iter().map(|u| (u.name.as_str(), u.new)).collect()
 }
+
+/// How far back [`MetaStore::recent_repos`] looks.
+pub const RECENT_EVENTS: usize = 10_000;
 
 pub(crate) fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
@@ -310,7 +314,7 @@ impl MetaStore for MemoryMetaStore {
     async fn recent_repos(&self, limit: usize) -> Result<Vec<String>, MetaError> {
         let events = self.events.lock().unwrap();
         let mut repos: Vec<String> = Vec::new();
-        for (_, event) in events.iter().rev() {
+        for (_, event) in events.iter().rev().take(RECENT_EVENTS) {
             if repos.len() == limit {
                 break;
             }

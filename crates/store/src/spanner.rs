@@ -407,8 +407,13 @@ impl SpannerMetaStore {
     }
 
     async fn read_recent_repos(&self, limit: usize) -> Result<Vec<String>, ReadError> {
-        let mut stmt = Statement::new("SELECT repo FROM events GROUP BY repo ORDER BY MAX(committed_at) DESC LIMIT @limit");
+        let mut stmt = Statement::new(
+            "SELECT repo FROM (
+               SELECT repo, committed_at FROM events@{FORCE_INDEX=events_feed} ORDER BY committed_at DESC LIMIT @recent
+             ) GROUP BY repo ORDER BY MAX(committed_at) DESC LIMIT @limit",
+        );
         stmt.add_param("limit", &(limit as i64));
+        stmt.add_param("recent", &(crate::meta::RECENT_EVENTS as i64));
         let mut tx = self.client.single().await?;
         let mut rows = tx.query(stmt).await?;
         let mut repos = Vec::new();

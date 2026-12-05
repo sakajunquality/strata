@@ -401,10 +401,15 @@ impl MetaStore for PostgresMetaStore {
             .get()
             .await?
             .query(
-                // In the feed's order, by transaction then row, as list_events reads it.
-                "SELECT repo FROM (SELECT DISTINCT ON (repo) repo, xid, id FROM events ORDER BY repo, xid DESC, id DESC) latest
+                // In the feed's order, by transaction then row, as list_events
+                // reads it; the latest events only, read along its index.
+                "SELECT repo FROM (
+                   SELECT DISTINCT ON (repo) repo, xid, id
+                   FROM (SELECT repo, xid, id FROM events ORDER BY xid DESC, id DESC LIMIT $2) recent
+                   ORDER BY repo, xid DESC, id DESC
+                 ) latest
                  ORDER BY xid DESC, id DESC LIMIT $1",
-                &[&(limit as i64)],
+                &[&(limit as i64), &(crate::meta::RECENT_EVENTS as i64)],
             )
             .await?;
         Ok(rows.iter().map(|r| r.get(0)).collect())

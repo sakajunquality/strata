@@ -223,7 +223,8 @@ impl Messages for ChannelReadHalf {
 /// of a fetch, and a push's pack waits its turn.
 const INPUT_BUFFER: usize = 64 << 10;
 
-/// What is held besides, when the input is not read: the session's messages
+/// What a push's session holds besides, when its input is not read (a
+/// fetch's holds up to a whole request): the session's messages
 /// are read all the same, to notice the client leave. (A session's messages
 /// queue up in front of its closing, and one not read holds up the whole
 /// connection, its loss included.)
@@ -234,8 +235,8 @@ const INPUT_HELD: usize = 1 << 20;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Input {
     /// A fetch: nothing comes after its request while it is answered, so a
-    /// client that sends more than [`INPUT_HELD`] unread is taken to have
-    /// gone.
+    /// client that sends more than the largest request
+    /// ([`MAX_FETCH_REQUEST`]) unread is taken to have gone.
     Requests,
     /// A push: its pack can be any size. Past [`INPUT_HELD`], the session
     /// waits until the input is read, as long as the push is held.
@@ -301,7 +302,7 @@ fn watch_session(mut messages: impl Messages, kind: Input) -> (DuplexStream, Gon
                 Some(ChannelMsg::Data { data }) if open && !ended => {
                     held_bytes += data.len();
                     held.push_back(data);
-                    if held_bytes > INPUT_HELD && kind == Input::Requests {
+                    if held_bytes > MAX_FETCH_REQUEST && kind == Input::Requests {
                         // Not a client git would make: it is not waited for.
                         break;
                     }
@@ -722,13 +723,30 @@ mod tests {
         assert!(settles(&mut gone).await);
 
         // A fetch's client that keeps sending what is not read is not waited for.
-        let (tx, rx) = mpsc::channel(8);
+        let (tx, rx) = mpsc::channel(64);
+        let chunk = Bytes::from(vec![b'x'; 1 << 20]);
         let (_input, mut gone) = watch_session(rx, Input::Requests);
         let flood = tokio::spawn(async move {
             while tx.send(ChannelMsg::Data { data: chunk.clone() }).await.is_ok() {}
         });
         assert!(tokio::time::timeout(Duration::from_secs(5), gone.wait()).await.is_ok());
         flood.abort();
+    }
+
+    #[tokio::test]
+    async fn a_large_fetch_request_sent_faster_than_it_is_read_is_kept_whole() {
+        let (tx, rx) = mpsc::channel(64);
+        let (mut input, mut gone) = watch_session(rx, Input::Requests);
+        let sent = vec![b'y'; 4 << 20];
+        for piece in sent.chunks(32 << 10) {
+            tx.send(ChannelMsg::Data { data: Bytes::copy_from_slice(piece) }).await.unwrap();
+        }
+        tx.send(ChannelMsg::Eof).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut read = Vec::new();
+        input.read_to_end(&mut read).await.unwrap();
+        assert!(read == sent, "{} bytes read of {}", read.len(), sent.len());
+        assert!(!settles(&mut gone).await);
     }
 
     #[tokio::test]

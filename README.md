@@ -43,7 +43,7 @@ are planned at once; the others wait for a slot, for up to
 Writing the pack out goes at the pace the client reads and is not limited.
 A fetch whose client has hung up, over HTTP or SSH, leaves the queue or stops
 its plan there, the shallow boundary's walk included. (Over SSH, a fetch's client
-that sends more than a megabyte past its request is taken to have gone.) While the pack is
+that sends more unread than the largest request, 16 MiB, is taken to have gone.) While the pack is
 planned (after that walk, which comes before anything can be sent), the client
 gets an empty packet every five seconds, as from git's own
 `uploadpack.keepAlive`, so that nothing in between takes it for dead.

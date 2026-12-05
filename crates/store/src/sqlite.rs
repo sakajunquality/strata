@@ -278,8 +278,11 @@ impl MetaStore for SqliteMetaStore {
 
     async fn recent_repos(&self, limit: usize) -> Result<Vec<String>, MetaError> {
         self.run(move |conn| {
-            let mut stmt = conn.prepare("SELECT repo FROM events GROUP BY repo ORDER BY MAX(id) DESC LIMIT ?1")?;
-            let rows = stmt.query_map([limit as i64], |r| r.get(0))?;
+            let mut stmt = conn.prepare(
+                "SELECT repo FROM (SELECT repo, id FROM events ORDER BY id DESC LIMIT ?1)
+                 GROUP BY repo ORDER BY MAX(id) DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map([crate::meta::RECENT_EVENTS as i64, limit as i64], |r| r.get(0))?;
             Ok(rows.collect::<Result<Vec<String>, _>>()?)
         })
         .await
