@@ -7,38 +7,16 @@
 //! short timeouts to give up. Loading them first moves that wait to before
 //! the node listens, where the platform's start-up check covers it.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 use strata_store::RefScope;
 
 use crate::App;
 
-/// Pages of the event feed read at most to find the busy repositories.
-const FEED_PAGES: usize = 50;
-const FEED_PAGE: usize = 1000;
-
 /// The repositories to load first: those named last in the event feed, then
 /// any others, up to `count`.
 async fn busiest(app: &App, count: usize) -> anyhow::Result<Vec<String>> {
-    // Where in the feed each repository was named last.
-    let mut last_seen: HashMap<String, usize> = HashMap::new();
-    let mut cursor: Option<String> = None;
-    let mut position = 0usize;
-    for _ in 0..FEED_PAGES {
-        let events = app.meta.list_events(cursor.as_deref(), FEED_PAGE).await?;
-        for event in &events {
-            last_seen.insert(event.repo.clone(), position);
-            position += 1;
-        }
-        match events.last() {
-            Some(last) if events.len() == FEED_PAGE => cursor = Some(last.cursor.clone()),
-            _ => break,
-        }
-    }
-    let mut ranked: Vec<(usize, String)> = last_seen.into_iter().map(|(repo, at)| (at, repo)).collect();
-    ranked.sort_unstable_by(|a, b| b.cmp(a));
-    let mut chosen: Vec<String> = ranked.into_iter().map(|(_, repo)| repo).take(count).collect();
+    let mut chosen = app.meta.recent_repos(count).await?;
     if chosen.len() < count {
         for repo in app.meta.list_repos().await? {
             if chosen.len() >= count {

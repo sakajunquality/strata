@@ -406,6 +406,18 @@ impl SpannerMetaStore {
         Ok(leases)
     }
 
+    async fn read_recent_repos(&self, limit: usize) -> Result<Vec<String>, ReadError> {
+        let mut stmt = Statement::new("SELECT repo FROM events GROUP BY repo ORDER BY MAX(committed_at) DESC LIMIT @limit");
+        stmt.add_param("limit", &(limit as i64));
+        let mut tx = self.client.single().await?;
+        let mut rows = tx.query(stmt).await?;
+        let mut repos = Vec::new();
+        while let Some(row) = rows.next().await? {
+            repos.push(row.column(0)?);
+        }
+        Ok(repos)
+    }
+
     async fn read_events(&self, micros: i64, id: &str, limit: usize) -> Result<Vec<Event>, ReadError> {
         let mut stmt = Statement::new(
             "SELECT UNIX_MICROS(committed_at), event_id, repo, created_at, payload FROM events
@@ -704,6 +716,10 @@ impl MetaStore for SpannerMetaStore {
             }
         };
         retry_read("list_events", READ_PAUSE, || self.read_events(micros, &id, limit)).await
+    }
+
+    async fn recent_repos(&self, limit: usize) -> Result<Vec<String>, MetaError> {
+        retry_read("recent_repos", READ_PAUSE, || self.read_recent_repos(limit)).await
     }
 
     async fn purge_events(&self, created_before: i64) -> Result<(), MetaError> {

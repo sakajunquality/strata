@@ -161,6 +161,9 @@ pub trait MetaStore: Send + Sync {
     /// that was already returned, so a reader that remembers the last cursor
     /// it saw misses nothing.
     async fn list_events(&self, after: Option<&str>, limit: usize) -> Result<Vec<Event>, MetaError>;
+    /// Up to `limit` repositories named in the event feed, the one named
+    /// last first: those busy lately, without reading the events themselves.
+    async fn recent_repos(&self, limit: usize) -> Result<Vec<String>, MetaError>;
     /// Drops events created before `created_before` (Unix seconds).
     async fn purge_events(&self, created_before: i64) -> Result<(), MetaError>;
 
@@ -302,6 +305,20 @@ impl MetaStore for MemoryMetaStore {
         let after: u64 = after.map_or(Ok(0), str::parse).map_err(|_| MetaError::BadCursor)?;
         let events = self.events.lock().unwrap();
         Ok(events.iter().filter(|(id, _)| *id > after).take(limit).map(|(_, event)| event.clone()).collect())
+    }
+
+    async fn recent_repos(&self, limit: usize) -> Result<Vec<String>, MetaError> {
+        let events = self.events.lock().unwrap();
+        let mut repos: Vec<String> = Vec::new();
+        for (_, event) in events.iter().rev() {
+            if repos.len() == limit {
+                break;
+            }
+            if !repos.contains(&event.repo) {
+                repos.push(event.repo.clone());
+            }
+        }
+        Ok(repos)
     }
 
     async fn purge_events(&self, created_before: i64) -> Result<(), MetaError> {

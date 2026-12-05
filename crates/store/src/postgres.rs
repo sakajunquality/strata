@@ -395,6 +395,16 @@ impl MetaStore for PostgresMetaStore {
             .collect())
     }
 
+    async fn recent_repos(&self, limit: usize) -> Result<Vec<String>, MetaError> {
+        let rows = self
+            .pool
+            .get()
+            .await?
+            .query("SELECT repo FROM events GROUP BY repo ORDER BY MAX(id) DESC LIMIT $1", &[&(limit as i64)])
+            .await?;
+        Ok(rows.iter().map(|r| r.get(0)).collect())
+    }
+
     async fn purge_events(&self, created_before: i64) -> Result<(), MetaError> {
         self.pool.get().await?.execute("DELETE FROM events WHERE created_at < $1", &[&created_before]).await?;
         Ok(())

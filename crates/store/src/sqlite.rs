@@ -276,6 +276,15 @@ impl MetaStore for SqliteMetaStore {
         .await
     }
 
+    async fn recent_repos(&self, limit: usize) -> Result<Vec<String>, MetaError> {
+        self.run(move |conn| {
+            let mut stmt = conn.prepare("SELECT repo FROM events GROUP BY repo ORDER BY MAX(id) DESC LIMIT ?1")?;
+            let rows = stmt.query_map([limit as i64], |r| r.get(0))?;
+            Ok(rows.collect::<Result<Vec<String>, _>>()?)
+        })
+        .await
+    }
+
     async fn purge_events(&self, created_before: i64) -> Result<(), MetaError> {
         self.run(move |conn| {
             conn.execute("DELETE FROM events WHERE created_at < ?1", [created_before])?;

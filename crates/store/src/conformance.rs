@@ -341,6 +341,11 @@ async fn events_and_deletion(store: &dyn MetaStore) {
     assert!(ours(store.list_events(Some(&all[2].cursor), 500).await.unwrap()).is_empty());
     assert!(store.list_events(start.as_deref(), 1).await.unwrap().len() <= 1);
     assert!(matches!(store.list_events(Some("not a cursor"), 10).await, Err(MetaError::BadCursor)));
+    // The repository named last comes first, named once however often. Runs
+    // at the same time may name theirs in between.
+    let recent = store.recent_repos(1000).await.unwrap();
+    assert_eq!(recent.iter().filter(|repo| **repo == name).count(), 1);
+    assert!(store.recent_repos(1).await.unwrap().len() <= 1);
 
     // Nothing is old enough to purge yet; then everything is.
     store.purge_events(1_600_000_000).await.unwrap();

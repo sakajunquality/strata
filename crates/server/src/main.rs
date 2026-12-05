@@ -225,15 +225,6 @@ async fn run() -> anyhow::Result<()> {
     let wait = |mut stopped: tokio::sync::watch::Receiver<bool>| async move {
         let _ = stopped.wait_for(|stop| *stop).await;
     };
-    let ssh = match args.ssh_listen {
-        None => None,
-        Some(address) => {
-            let key = host_key(&args.ssh_host_key.unwrap_or_else(|| args.data_dir.join("ssh_host_key")))?;
-            let listener = tokio::net::TcpListener::bind(address).await.with_context(|| format!("listening for SSH on {address}"))?;
-            tracing::info!("listening on ssh://{}", listener.local_addr()?);
-            Some(tokio::spawn(serve_ssh(app.clone(), listener, key, wait(stopped.clone()))))
-        }
-    };
     let stopper = app.clone();
     let stopped_maintenance = tokio::spawn(async move {
         stop_signal().await;
@@ -243,10 +234,19 @@ async fn run() -> anyhow::Result<()> {
         stopper.stop_maintenance().await;
     });
 
-    // Before listening: a platform sends traffic to a node once it listens.
+    // Before listening, on either protocol: a platform sends traffic to a node once it listens.
     if app.options.role != Role::Maintain {
         warm(&app, args.warm_repos, Duration::from_secs(args.warm_secs)).await;
     }
+    let ssh = match args.ssh_listen {
+        None => None,
+        Some(address) => {
+            let key = host_key(&args.ssh_host_key.unwrap_or_else(|| args.data_dir.join("ssh_host_key")))?;
+            let listener = tokio::net::TcpListener::bind(address).await.with_context(|| format!("listening for SSH on {address}"))?;
+            tracing::info!("listening on ssh://{}", listener.local_addr()?);
+            Some(tokio::spawn(serve_ssh(app.clone(), listener, key, wait(stopped.clone()))))
+        }
+    };
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     tracing::info!("listening on http://{}", listener.local_addr()?);
     axum::serve(listener, router(app)).with_graceful_shutdown(wait(stopped)).await?;

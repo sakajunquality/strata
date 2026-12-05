@@ -302,6 +302,10 @@ impl MetaStore for MeteredMeta {
         let started = Instant::now();
         self.done("list_events", started, self.inner.list_events(after, limit).await)
     }
+    async fn recent_repos(&self, limit: usize) -> Result<Vec<String>, MetaError> {
+        let started = Instant::now();
+        self.done("recent_repos", started, self.inner.recent_repos(limit).await)
+    }
     async fn purge_events(&self, created_before: i64) -> Result<(), MetaError> {
         let started = Instant::now();
         self.done("purge_events", started, self.inner.purge_events(created_before).await)
