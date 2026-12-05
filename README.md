@@ -48,6 +48,23 @@ planned (after that walk, which comes before anything can be sent), the client
 gets an empty packet every five seconds, as from git's own
 `uploadpack.keepAlive`, so that nothing in between takes it for dead.
 
+A clone can start from a bundle, as git's `bundle-uri` has it: the pack
+that the last pruning compaction wrote holds everything the refs reached
+then, and nothing else, so with a header naming those refs in front it is a
+git bundle. A client that asks (one recent enough, with
+`git config --global transfer.bundleURI true`; tested with git 2.55)
+downloads it as a plain file from `<repo>.git/bundle/<pack>`, streamed from
+object storage, and then fetches only what was pushed since. No pack is
+planned or written for it. The bundle is offered and served only while
+every ref it names is still reachable from the repository's refs: once a
+branch is deleted or force-pushed away from history nothing else has, it
+stops until the next pruning compaction makes a new one, and clients clone
+as before. Over HTTP the bundle's address is given relative to the one the
+client fetches from. Over SSH it is offered only where `--public-url` says
+how to reach the node over HTTP, and downloading it takes credentials the
+authorization hook accepts over HTTP; without them git falls back to an
+ordinary clone. Clients that do not ask clone as before.
+
 A request reads only the refs it is about: the ones a fetch asks to have
 listed, the ones a push updates, the one a revision names. A repository with
 hundreds of thousands of refs answers as fast as one with ten, except where
@@ -380,6 +397,7 @@ scrape_configs:
 | `strata_fetch_queue_seconds`, `strata_fetch_plan_seconds` | Where a slow fetch spent its time: waiting for a slot to be planned in (`--max-fetch-plans`), and working out what to send. A wait of a second or more, and a plan of ten seconds or more, are also logged. |
 | `strata_ssh_commands_total{service,result}`, `strata_ssh_command_duration_seconds{service}` | Commands over SSH (`upload-pack`, `receive-pack`, `other`): `ok`, `refused` or `aborted` (the client left). Their fetches and pushes are counted in the rows around this one too. |
 | `strata_lfs_objects_total{op}`, `strata_lfs_bytes_total{op}` | Large files sent out (`download`) and taken in (`upload`). |
+| `strata_bundle_bytes_total` | Bytes of bundles sent to clones that start from one (bundle-uri). |
 | `strata_pushes_total{result}`, `strata_push_bytes_total`, `strata_push_wait_seconds` | Pushes `accepted` or `rejected`, the pack data they brought, and how long they were held back for compaction (`--wait-at`). |
 | `strata_compactions_total{result}`, `strata_compaction_duration_seconds`, `strata_compaction_objects_total`, `strata_compactions_pending` | Compaction: runs that `merged` packs, found `nothing` to do or ended in `error`, and the repositories waiting (always 0 on a node with `--role serve`). |
 | `strata_hook_requests_total{hook,result}`, `strata_hook_duration_seconds{hook}`, `strata_authz_cache_total{result}` | The application's `authz` and `pre-receive` hooks, and how often an authorization was answered from memory. |

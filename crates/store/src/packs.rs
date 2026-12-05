@@ -300,6 +300,9 @@ pub struct PackStore {
     /// run to hundreds of megabytes: what a node that just started, with
     /// nothing loaded, would otherwise do for every request at once.
     loading: Mutex<HashMap<String, Arc<OnceCell<Arc<PackFile>>>>>,
+    /// Packs' bundle headers, or that a pack has none: both are written
+    /// before a pack is ever listed, and never change.
+    bundles: Cache<String, Option<Bytes>>,
     next_id: AtomicU64,
 }
 
@@ -339,6 +342,12 @@ const PACK: &str = "pack";
 const INDEX: &str = "idx";
 const GRAPH: &str = "graph";
 const BITMAP: &str = "bitmap";
+/// The start of a git bundle whose pack is this one: see [`PackStore::put_bundle_header`].
+const BUNDLE: &str = "bundle";
+
+/// Room for bundle headers: a line per ref, so a few hundred kilobytes for a
+/// repository with thousands of branches.
+const BUNDLE_CACHE_BYTES: u64 = 64 << 20;
 
 fn object_path(pool_id: &str, pack_id: &str, ext: &str) -> Path {
     Path::from(format!("pools/{pool_id}/packs/pack-{pack_id}.{ext}"))
@@ -386,6 +395,10 @@ impl PackStore {
                 .weigher(|_, pack: &Arc<PackFile>| u32::try_from((pack.memory() >> 10) + 1).unwrap_or(u32::MAX))
                 .build(),
             loading: Mutex::new(HashMap::new()),
+            bundles: Cache::builder()
+                .max_capacity(BUNDLE_CACHE_BYTES)
+                .weigher(|_, header: &Option<Bytes>| weight(header.as_ref().map_or(0, Bytes::len)))
+                .build(),
             next_id: AtomicU64::new(0),
         }
     }
@@ -646,12 +659,42 @@ impl PackStore {
         Ok(found.len())
     }
 
+    /// Stores what, put in front of a pack, makes it a git bundle (its
+    /// header: the refs it holds everything for). For a pack closed under
+    /// reachability from those refs, and before it is listed anywhere.
+    pub async fn put_bundle_header(&self, pool_id: &str, pack_id: &str, header: Bytes) -> anyhow::Result<()> {
+        self.blocks.store.put(&object_path(pool_id, pack_id, BUNDLE), header.clone().into()).await.context("storing a bundle header")?;
+        self.bundles.insert(cache_key(pool_id, pack_id), Some(header));
+        Ok(())
+    }
+
+    /// A pack's bundle header, if it has one.
+    pub async fn bundle_header(&self, pool_id: &str, pack_id: &str) -> anyhow::Result<Option<Bytes>> {
+        let key = cache_key(pool_id, pack_id);
+        if let Some(found) = self.bundles.get(&key) {
+            return Ok(found);
+        }
+        let found = self.optional(&object_path(pool_id, pack_id, BUNDLE)).await.context("reading a bundle header")?;
+        self.bundles.insert(key, found.clone());
+        Ok(found)
+    }
+
+    /// A pack's data, whole, to be streamed out.
+    pub async fn pack_get(&self, pool_id: &str, pack_id: &str) -> anyhow::Result<Option<object_store::GetResult>> {
+        match self.blocks.store.get(&object_path(pool_id, pack_id, PACK)).await {
+            Ok(found) => Ok(Some(found)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading pack {pack_id}")),
+        }
+    }
+
     /// Deletes a pack and everything stored with it. Missing files are fine:
     /// a previous attempt may have got part of the way.
     pub async fn delete(&self, pool_id: &str, pack_id: &str) -> anyhow::Result<()> {
         self.opened.invalidate(&cache_key(pool_id, pack_id));
+        self.bundles.invalidate(&cache_key(pool_id, pack_id));
         // The index goes first: without it the pack no longer counts as present.
-        for ext in [INDEX, PACK, GRAPH, BITMAP] {
+        for ext in [INDEX, PACK, GRAPH, BITMAP, BUNDLE] {
             match self.blocks.store.delete(&object_path(pool_id, pack_id, ext)).await {
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
                 Err(e) => return Err(e).with_context(|| format!("deleting pack {pack_id}")),

@@ -15,6 +15,7 @@ use bytes::Bytes;
 use strata_store::{MetaError, MetaStore, PackStore, RefScope, Txn};
 
 mod auth;
+mod bundle;
 mod compaction;
 mod content;
 mod hooks;
@@ -167,6 +168,7 @@ pub struct App {
     hooks: hooks::Hooks,
     /// Recent answers of the authorization hook.
     decisions: Option<moka::sync::Cache<String, auth::Decision>>,
+    pub(crate) bundle_checks: bundle::BundleChecks,
     pub(crate) metrics: Arc<Metrics>,
     /// Slots for planning fetches, see [`Options::max_fetch_plans`].
     fetch_plans: Arc<tokio::sync::Semaphore>,
@@ -192,6 +194,7 @@ impl App {
             hooks: hooks::Hooks::new(options.hook_secret.clone(), metrics.clone()),
             metrics,
             decisions,
+            bundle_checks: bundle::bundle_checks(),
             options,
             node_id: PackStore::new_pack_id(),
             compactions: compaction::Queue::default(),
@@ -359,6 +362,13 @@ async fn route(app: &App, method: Method, uri: &Uri, headers: &HeaderMap, body: 
         };
     }
 
+    // Only a GET of a pack's id: a repository may have `bundle` in its name.
+    let bundle = path.rsplit_once("/bundle/").filter(|(_, id)| method == Method::GET && !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()));
+    if let Some((name, pack_id)) = bundle {
+        let granted = auth::authorize_git(app, auth::Presented::by_http(headers), repo_name(name)?, Access::Read).await?;
+        return bundle::serve(app, &granted.repo, pack_id).await;
+    }
+
     if let Some(name) = path.strip_suffix("/git-upload-pack") {
         if method != Method::POST {
             return Err(method_not_allowed());
@@ -369,7 +379,9 @@ async fn route(app: &App, method: Method, uri: &Uri, headers: &HeaderMap, body: 
             .map_err(|_| HttpError::new(StatusCode::PAYLOAD_TOO_LARGE, "fetch request too large"))?;
         let body = decode_body(headers, body)?;
         let response = if wants_v2(headers) {
-            upload_pack::handle(app, &granted.repo, body).await?
+            // Relative to the URL the client fetches from: its scheme, host,
+            // credentials and the repository's name as the client knows it.
+            upload_pack::handle(app, &granted.repo, body, Some("bundle")).await?
         } else {
             let repo = app.meta.get_repo(&granted.repo, &RefScope::none()).await?.ok_or_else(HttpError::not_found)?;
             upload_pack::handle_v0(app, repo, body).await?

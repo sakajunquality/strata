@@ -2084,3 +2084,129 @@ async fn maintenance_under_way_on_any_node_is_listed() {
     let (_, idle) = get(url, Some("root-secret")).await.unwrap();
     assert_eq!(json(&idle)["compacting"], serde_json::json!([]));
 }
+
+/// A clone that asks (`transfer.bundleURI`) starts from the bundle the last
+/// pruning compaction left, and fetches only what was pushed since; once a
+/// branch is deleted or force-pushed so that the bundle holds what no ref
+/// reaches any more, it is no longer offered or served.
+#[tokio::test(flavor = "multi_thread")]
+async fn clones_start_from_the_bundle_a_compaction_left() {
+    let options = Options { auto_create: true, compact_at: usize::MAX, ..Options::default() };
+    let (base, app) = start_with(options).await;
+    let url = format!("{base}/acme/bundled.git");
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let work = root.join("work");
+
+    // Runs git in the working copy, off the async threads.
+    let run = |args: Vec<String>| {
+        let work = work.clone();
+        tokio::task::spawn_blocking(move || git(&work, &args.iter().map(String::as_str).collect::<Vec<_>>()))
+    };
+    let commits = |from: u32, to: u32| {
+        let work = work.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut last = String::new();
+            for n in from..=to {
+                let body: String = (0..500).map(|i| format!("version {n} line {i}\n")).collect();
+                std::fs::write(work.join("notes.txt"), body).unwrap();
+                last = commit_on(&work, n, &format!("commit {n}"));
+            }
+            last
+        })
+    };
+    // Clones with bundle-uri on; returns HEAD and the refs the bundle brought.
+    let clone = |name: &'static str| {
+        let (root, url) = (root.clone(), url.clone());
+        tokio::task::spawn_blocking(move || {
+            let dir = root.join(name);
+            git(&root, &["-c", "transfer.bundleURI=true", "clone", "-q", &url, name]);
+            git(&dir, &["fsck", "--strict"]);
+            (git(&dir, &["rev-parse", "HEAD"]), git(&dir, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/bundles"]))
+        })
+    };
+    let download = |pack_id: String| {
+        let (root, url) = (root.clone(), url.clone());
+        tokio::task::spawn_blocking(move || {
+            let path = root.join(format!("{pack_id}.bundle"));
+            let fetched = Command::new("curl").args(["-sf", "-o"]).arg(&path).arg(format!("{url}/bundle/{pack_id}")).status().unwrap();
+            fetched.success().then_some(path)
+        })
+    };
+
+    std::fs::create_dir_all(&work).unwrap();
+    run(vec!["init".into(), "-q".into(), "-b".into(), "main".into()]).await.unwrap();
+    let first = commits(1, 3).await.unwrap();
+    run(vec!["push".into(), "-q".into(), url.clone(), "main".into()]).await.unwrap();
+    // A branch with work of its own, and one already merged.
+    run(vec!["checkout".into(), "-q".into(), "-b".into(), "topic".into()]).await.unwrap();
+    let topic = commits(10, 10).await.unwrap();
+    run(vec!["checkout".into(), "-q".into(), "main".into()]).await.unwrap();
+    run(vec!["branch".into(), "merged".into(), "main~1".into()]).await.unwrap();
+    run(vec!["push".into(), "-q".into(), url.clone(), "topic".into(), "merged".into()]).await.unwrap();
+
+    // No compaction yet, so no bundle: an ordinary clone.
+    let (head, bundled) = clone("before").await.unwrap();
+    assert_eq!(head, first);
+    assert_eq!(bundled, "");
+
+    compact(&app, "acme/bundled", true).await.unwrap().expect("a pack to rewrite");
+    let pack_id = app.meta.get_repo("acme/bundled", &strata_store::RefScope::none()).await.unwrap().unwrap().packs[0].clone();
+    let latest = commits(4, 5).await.unwrap();
+    run(vec!["push".into(), "-q".into(), url.clone(), "main".into(), ":merged".into()]).await.unwrap();
+
+    // Moved forward and a merged branch deleted: everything bundled is still reachable.
+    let (head, bundled) = clone("after").await.unwrap();
+    assert_eq!(head, latest);
+    assert!(bundled.contains(&format!("refs/bundles/heads/main {first}")), "{bundled}");
+    assert!(bundled.contains(&format!("refs/bundles/heads/topic {topic}")), "{bundled}");
+
+    // What is downloaded is a plain git bundle.
+    let path = download(pack_id.clone()).await.unwrap().expect("the current bundle is served");
+    let before = root.join("before");
+    tokio::task::spawn_blocking(move || git(&before, &["bundle", "verify", "-q", path.to_str().unwrap()])).await.unwrap();
+    assert!(download("nosuchpack".into()).await.unwrap().is_none());
+
+    // Deleting the branch leaves its commit reachable from nothing: the
+    // bundle would hand it out, so it is not offered or served any more.
+    run(vec!["push".into(), "-q".into(), url.clone(), ":topic".into()]).await.unwrap();
+    let (head, bundled) = clone("deleted").await.unwrap();
+    assert_eq!(head, latest);
+    assert_eq!(bundled, "");
+    assert!(download(pack_id).await.unwrap().is_none());
+
+    // Compacting again prunes the deleted branch's commit and makes a new
+    // bundle, and the one after that (of a lone pack, when asked) too.
+    compact(&app, "acme/bundled", true).await.unwrap().expect("a pack to rewrite");
+    compact(&app, "acme/bundled", true).await.unwrap().expect("a lone pack rewritten when asked");
+    let (head, bundled) = clone("again").await.unwrap();
+    assert_eq!(head, latest);
+    assert_eq!(bundled, format!("refs/bundles/heads/main {latest}"));
+}
+
+/// A repository may be called `bundle`, and be reached without `.git`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_named_bundle_is_fetched_and_pushed() {
+    let options = Options { auto_create: true, ..Options::default() };
+    let (base, _app) = start_with(options).await;
+    let url = format!("{base}/team/bundle");
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        git(&work, &["init", "-q", "-b", "main"]);
+        std::fs::write(work.join("a.txt"), "one\n").unwrap();
+        let first = commit_on(&work, 1, "first");
+        git(&work, &["push", "-q", &url, "main"]);
+        git(&root, &["-c", "transfer.bundleURI=true", "clone", "-q", &url, "copy"]);
+        assert_eq!(git(&root.join("copy"), &["rev-parse", "HEAD"]), first);
+        std::fs::write(work.join("a.txt"), "two\n").unwrap();
+        let second = commit_on(&work, 2, "second");
+        git(&work, &["push", "-q", &url, "main"]);
+        git(&root.join("copy"), &["pull", "-q", "--ff-only"]);
+        assert_eq!(git(&root.join("copy"), &["rev-parse", "HEAD"]), second);
+    })
+    .await
+    .unwrap();
+}
