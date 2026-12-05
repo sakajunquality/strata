@@ -10,6 +10,7 @@
 //! written for them, and the download is a copy from object storage.
 
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
+use std::hash::{Hash, Hasher};
 
 use axum::body::Body;
 use axum::http::{header, StatusCode};
@@ -58,7 +59,7 @@ fn header_tips(header: &[u8]) -> Option<Vec<Oid>> {
     Some(tips)
 }
 
-/// Whether everything `tips` reach is still reachable from `refs`: if a
+/// Whether everything `tips` (none of them a current ref) reach is still reachable from `refs`: if a
 /// branch was deleted or force-pushed away since the bundle was made, what
 /// only it reached must not be handed to whoever clones next.
 fn still_reachable(packs: &PackSet, tips: &[Oid], refs: &[Oid]) -> strata_git::Result<bool> {
@@ -107,10 +108,19 @@ fn still_reachable(packs: &PackSet, tips: &[Oid], refs: &[Oid]) -> strata_git::R
     Ok(missing.is_empty())
 }
 
+/// Decisions of [`still_reachable`], by pool, bundle pack and the refs they
+/// were made against.
+pub(crate) type BundleChecks = moka::sync::Cache<(String, String, u64), bool>;
+
+pub(crate) fn bundle_checks() -> BundleChecks {
+    moka::sync::Cache::builder().max_capacity(10_000).time_to_live(std::time::Duration::from_secs(3600)).build()
+}
+
 /// The pack of `repo` that can be handed out as a bundle, if any: the
 /// newest one with a header, as long as what it holds is all still
-/// reachable. `repo` must have every ref.
-async fn current_bundle(app: &App, repo: &RepoState) -> Result<Option<(String, Bytes)>, HttpError> {
+/// reachable. With `only`, nothing unless that is the one. `repo` must have
+/// every ref.
+async fn current_bundle(app: &App, repo: &RepoState, only: Option<&str>) -> Result<Option<(String, Bytes)>, HttpError> {
     let mut found = None;
     for pack_id in repo.packs.iter().rev() {
         if let Some(header) = app.packs.bundle_header(&repo.pool_id, pack_id).await? {
@@ -119,14 +129,36 @@ async fn current_bundle(app: &App, repo: &RepoState) -> Result<Option<(String, B
         }
     }
     let Some((pack_id, header)) = found else { return Ok(None) };
+    if only.is_some_and(|only| only != pack_id) {
+        return Ok(None);
+    }
     let Some(tips) = header_tips(&header) else { return Ok(None) };
-    let packs = app.packs.open(&repo.pool_id, &repo.packs).await?;
     let refs: Vec<Oid> = repo.refs.values().copied().collect();
-    let current = tokio::task::spawn_blocking(move || still_reachable(&packs, &tips, &refs))
-        .await
-        .map_err(anyhow::Error::from)?
-        .map_err(anyhow::Error::from)?;
-    Ok(current.then_some((pack_id, header)))
+    let current: HashSet<&Oid> = refs.iter().collect();
+    // Usually every ref the bundle names is where it was, or most are: only
+    // the others need looking at.
+    let moved: Vec<Oid> = tips.into_iter().filter(|tip| !current.contains(tip)).collect();
+    if moved.is_empty() {
+        return Ok(Some((pack_id, header)));
+    }
+    let key = (repo.pool_id.clone(), pack_id.clone(), {
+        let mut hasher = std::hash::DefaultHasher::new();
+        repo.refs.hash(&mut hasher);
+        hasher.finish()
+    });
+    let decided = match app.bundle_checks.get(&key) {
+        Some(decided) => decided,
+        None => {
+            let packs = app.packs.open(&repo.pool_id, &repo.packs).await?;
+            let checks = app.bundle_checks.clone();
+            // Clones that ask at the same time wait for one check.
+            tokio::task::spawn_blocking(move || checks.try_get_with(key, || still_reachable(&packs, &moved, &refs)))
+                .await
+                .map_err(anyhow::Error::from)?
+                .map_err(|e| anyhow::anyhow!("checking a bundle: {e}"))?
+        }
+    };
+    Ok(decided.then_some((pack_id, header)))
 }
 
 /// The answer to `command=bundle-uri`: where the repository's bundle is, if
@@ -137,7 +169,7 @@ pub(crate) async fn advertise(app: &App, repo: &str, prefix: Option<&str>) -> Re
     let mut out = Vec::new();
     if let Some(prefix) = prefix {
         let state = app.meta.get_repo(repo, &RefScope::All).await?.ok_or_else(HttpError::not_found)?;
-        if let Some((pack_id, _)) = current_bundle(app, &state).await? {
+        if let Some((pack_id, _)) = current_bundle(app, &state, None).await? {
             pktline::write(&mut out, "bundle.version=1\n");
             pktline::write(&mut out, "bundle.mode=all\n");
             pktline::write(&mut out, format!("bundle.pack.uri={prefix}/{pack_id}\n"));
@@ -157,10 +189,7 @@ pub(crate) async fn serve(app: &App, repo: &str, pack_id: &str) -> Result<Respon
         return Err(gone());
     }
     let state = app.meta.get_repo(repo, &RefScope::All).await?.ok_or_else(HttpError::not_found)?;
-    let header = match current_bundle(app, &state).await? {
-        Some((current, header)) if current == pack_id => header,
-        _ => return Err(gone()),
-    };
+    let (_, header) = current_bundle(app, &state, Some(pack_id)).await?.ok_or_else(gone)?;
     let pack = app.packs.pack_get(&state.pool_id, pack_id).await?.ok_or_else(gone)?;
     let size = header.len() as u64 + pack.meta.size;
     let sent = app.metrics.bundle_bytes.clone();
@@ -172,6 +201,8 @@ pub(crate) async fn serve(app: &App, repo: &str, pack_id: &str) -> Result<Respon
     });
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, "application/x-git-bundle")
+        // It may stop being served at any moment: no copy kept on the way may stand in for it.
+        .header(header::CACHE_CONTROL, "no-store")
         .header(header::CONTENT_LENGTH, size)
         .body(Body::from_stream(body))
         .expect("static headers are valid"))

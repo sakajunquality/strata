@@ -2174,4 +2174,39 @@ async fn clones_start_from_the_bundle_a_compaction_left() {
     assert_eq!(head, latest);
     assert_eq!(bundled, "");
     assert!(download(pack_id).await.unwrap().is_none());
+
+    // Compacting again prunes the deleted branch's commit and makes a new
+    // bundle, and the one after that (of a lone pack, when asked) too.
+    compact(&app, "acme/bundled", true).await.unwrap().expect("a pack to rewrite");
+    compact(&app, "acme/bundled", true).await.unwrap().expect("a lone pack rewritten when asked");
+    let (head, bundled) = clone("again").await.unwrap();
+    assert_eq!(head, latest);
+    assert_eq!(bundled, format!("refs/bundles/heads/main {latest}"));
+}
+
+/// A repository may be called `bundle`, and be reached without `.git`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_named_bundle_is_fetched_and_pushed() {
+    let options = Options { auto_create: true, ..Options::default() };
+    let (base, _app) = start_with(options).await;
+    let url = format!("{base}/team/bundle");
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        git(&work, &["init", "-q", "-b", "main"]);
+        std::fs::write(work.join("a.txt"), "one\n").unwrap();
+        let first = commit_on(&work, 1, "first");
+        git(&work, &["push", "-q", &url, "main"]);
+        git(&root, &["-c", "transfer.bundleURI=true", "clone", "-q", &url, "copy"]);
+        assert_eq!(git(&root.join("copy"), &["rev-parse", "HEAD"]), first);
+        std::fs::write(work.join("a.txt"), "two\n").unwrap();
+        let second = commit_on(&work, 2, "second");
+        git(&work, &["push", "-q", &url, "main"]);
+        git(&root.join("copy"), &["pull", "-q", "--ff-only"]);
+        assert_eq!(git(&root.join("copy"), &["rev-parse", "HEAD"]), second);
+    })
+    .await
+    .unwrap();
 }

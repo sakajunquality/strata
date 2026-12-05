@@ -267,9 +267,11 @@ async fn compact_leased(app: &App, name: &str, full: bool) -> anyhow::Result<Opt
     let mut chosen: Vec<usize> = if whole { (0..files.len()).collect() } else { compact::geometric_selection(&sizes) };
     chosen.sort_unstable();
     let whole_pool = chosen.len() == files.len();
-    // A lone pack is still worth rewriting once, to prune it and give it bitmaps.
-    let lone_without_bitmaps = whole && files.len() == 1 && lacks_bitmaps;
-    if chosen.len() < 2 && !lone_without_bitmaps {
+    // A lone pack is still worth rewriting once, to prune it and give it
+    // bitmaps; and when asked, to prune what refs no longer reach (and make
+    // a bundle that clones can start from again).
+    let lone_worth_rewriting = whole && files.len() == 1 && (lacks_bitmaps || full);
+    if chosen.len() < 2 && !lone_worth_rewriting {
         return Ok(None);
     }
 

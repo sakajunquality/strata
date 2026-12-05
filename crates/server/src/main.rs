@@ -167,7 +167,12 @@ async fn run() -> anyhow::Result<()> {
     let args = Args::parse();
     if let Some(url) = &args.public_url {
         // Clients are sent to it for large files and bundles.
-        anyhow::ensure!(url.starts_with("https://") || url.starts_with("http://"), "--public-url must be an http(s) URL, such as https://git.example.com");
+        let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
+        let host = rest.map(|rest| rest.split('/').next().unwrap_or_default());
+        anyhow::ensure!(
+            host.is_some_and(|host| !host.is_empty()) && !url.contains(['?', '#']),
+            "--public-url must be an http(s) URL with a host and no query, such as https://git.example.com"
+        );
     }
 
     std::fs::create_dir_all(&args.data_dir).with_context(|| format!("creating {}", args.data_dir.display()))?;
