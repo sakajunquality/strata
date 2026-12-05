@@ -285,6 +285,11 @@ async fn hold_back(app: &App, scope: &RefScope, repo: &mut RepoState) -> Result<
     if limit > 0 {
         // Pushes that did not wait count too: as waits of no time.
         app.metrics.push_waited(started.elapsed());
+        if repo.packs.len() >= limit {
+            // Compaction is not keeping up, or not running at all: this is the
+            // line to alert on where metrics are not scraped.
+            tracing::warn!(repo = %repo.name, packs = repo.packs.len(), wait_at = limit, "push held for the longest wait; compaction is behind");
+        }
     }
     Ok(())
 }
