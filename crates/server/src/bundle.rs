@@ -205,6 +205,12 @@ pub(crate) async fn serve(app: &App, repo: &str, pack_id: &str) -> Result<Respon
     let state = app.meta.get_repo(repo, &RefScope::All).await?.ok_or_else(HttpError::not_found)?;
     let (_, header) = current_bundle(app, &state, Some(pack_id)).await?.ok_or_else(gone)?;
     let pack = app.packs.pack_get(&state.pool_id, pack_id).await?.ok_or_else(gone)?;
+    // The check was against the refs as they were when this request came:
+    // if any has moved since, or the pack was replaced, start over instead.
+    let now = app.meta.get_repo(repo, &RefScope::none()).await?.ok_or_else(HttpError::not_found)?;
+    if now.refs_version != state.refs_version || !now.packs.iter().any(|id| id == pack_id) {
+        return Err(gone());
+    }
     let size = header.len() as u64 + pack.meta.size;
     let sent = app.metrics.bundle_bytes.clone();
     let body = tokio_stream::once(Ok::<Bytes, object_store::Error>(header)).chain(pack.into_stream()).map(move |chunk| {
