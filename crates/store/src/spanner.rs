@@ -251,7 +251,7 @@ where
     }
 }
 
-type TxFuture<'tx, T>= Pin<Box<dyn Future<Output = Result<T, TxError>> + Send + 'tx>>;
+type TxFuture<'tx, T> = Pin<Box<dyn Future<Output = Result<T, TxError>> + Send + 'tx>>;
 
 pub struct SpannerMetaStore {
     client: Client,
