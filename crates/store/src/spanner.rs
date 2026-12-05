@@ -27,7 +27,7 @@ use gcloud_spanner::transaction_rw::ReadWriteTransaction;
 use gcloud_spanner::value::CommitTimestamp;
 use strata_git::Oid;
 
-use crate::meta::{final_refs, new_repo, unix_now, Event, Garbage, MetaError, MetaStore, RefScope, RepoState, Txn};
+use crate::meta::{final_refs, new_repo, unix_now, Event, Garbage, Lease, MetaError, MetaStore, RefScope, RepoState, Txn};
 
 /// Tables, each with the statements that create it. `refs` is stored
 /// inside its repository's row range, so a repository's metadata is read and
@@ -394,6 +394,18 @@ impl SpannerMetaStore {
         Ok(garbage)
     }
 
+    async fn read_leases(&self) -> Result<Vec<Lease>, ReadError> {
+        let mut stmt = Statement::new("SELECT lease_key, holder, expires_at FROM leases WHERE expires_at > @now ORDER BY lease_key");
+        stmt.add_param("now", &unix_now());
+        let mut tx = self.client.single().await?;
+        let mut rows = tx.query(stmt).await?;
+        let mut leases = Vec::new();
+        while let Some(row) = rows.next().await? {
+            leases.push(Lease { key: row.column(0)?, holder: row.column(1)?, expires_at: row.column(2)? });
+        }
+        Ok(leases)
+    }
+
     async fn read_events(&self, micros: i64, id: &str, limit: usize) -> Result<Vec<Event>, ReadError> {
         let mut stmt = Statement::new(
             "SELECT UNIX_MICROS(committed_at), event_id, repo, created_at, payload FROM events
@@ -652,6 +664,11 @@ impl MetaStore for SpannerMetaStore {
             })
         })
         .await
+    }
+
+    async fn list_leases(&self, prefix: &str) -> Result<Vec<Lease>, MetaError> {
+        let leases = retry_read("list_leases", READ_PAUSE, || self.read_leases()).await?;
+        Ok(leases.into_iter().filter(|lease| lease.key.starts_with(prefix)).collect())
     }
 
     async fn delete_repo(&self, name: &str) -> Result<bool, MetaError> {

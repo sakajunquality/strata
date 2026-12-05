@@ -112,6 +112,15 @@ pub struct Event {
     pub payload: String,
 }
 
+/// An unexpired maintenance claim, see [`MetaStore::try_lease`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lease {
+    pub key: String,
+    pub holder: String,
+    /// Unix seconds.
+    pub expires_at: i64,
+}
+
 /// A pack no manifest refers to any more.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Garbage {
@@ -165,6 +174,9 @@ pub trait MetaStore: Send + Sync {
     /// maintenance at a time; correctness never depends on it.
     async fn try_lease(&self, key: &str, holder: &str, ttl_secs: i64) -> Result<bool, MetaError>;
     async fn release_lease(&self, key: &str, holder: &str) -> Result<(), MetaError>;
+    /// The unexpired leases whose keys start with `prefix`, by key: what
+    /// maintenance is under way, for whoever wants to wait for it to end.
+    async fn list_leases(&self, prefix: &str) -> Result<Vec<Lease>, MetaError>;
 }
 
 /// What a set of ref updates leaves behind: per ref, its final value. A ref
@@ -322,6 +334,20 @@ impl MetaStore for MemoryMetaStore {
             leases.remove(key);
         }
         Ok(())
+    }
+
+    async fn list_leases(&self, prefix: &str) -> Result<Vec<Lease>, MetaError> {
+        let now = unix_now();
+        let mut found: Vec<Lease> = self
+            .leases
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(key, (_, expires_at))| key.starts_with(prefix) && *expires_at > now)
+            .map(|(key, (holder, expires_at))| Lease { key: key.clone(), holder: holder.clone(), expires_at: *expires_at })
+            .collect();
+        found.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(found)
     }
 }
 

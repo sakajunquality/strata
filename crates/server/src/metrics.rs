@@ -18,7 +18,7 @@ use object_store::{
     UploadPart,
 };
 use prometheus::{Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry, TextEncoder};
-use strata_store::{Event, Garbage, MetaError, MetaStore, RefScope, RepoState, Txn};
+use strata_store::{Event, Garbage, Lease, MetaError, MetaStore, RefScope, RepoState, Txn};
 use tokio_stream::StreamExt;
 
 /// From a ref lookup to a large clone or compaction.
@@ -321,6 +321,10 @@ impl MetaStore for MeteredMeta {
     async fn release_lease(&self, key: &str, holder: &str) -> Result<(), MetaError> {
         let started = Instant::now();
         self.done("release_lease", started, self.inner.release_lease(key, holder).await)
+    }
+    async fn list_leases(&self, prefix: &str) -> Result<Vec<Lease>, MetaError> {
+        let started = Instant::now();
+        self.done("list_leases", started, self.inner.list_leases(prefix).await)
     }
 }
 

@@ -14,7 +14,7 @@ use strata_git::Oid;
 use tokio_postgres::IsolationLevel;
 
 use crate::meta::{
-    final_refs, new_repo, prefix_end, unix_now, Event, Garbage, MetaError, MetaStore, RefScope, RepoState, Txn,
+    final_refs, new_repo, prefix_end, unix_now, Event, Garbage, Lease, MetaError, MetaStore, RefScope, RepoState, Txn,
 };
 
 /// Run under an advisory lock, so that nodes starting together do not trip
@@ -458,6 +458,20 @@ impl MetaStore for PostgresMetaStore {
             )
             .await?;
         Ok(())
+    }
+
+    async fn list_leases(&self, prefix: &str) -> Result<Vec<Lease>, MetaError> {
+        let rows = self
+            .pool
+            .get()
+            .await?
+            .query("SELECT key, holder, expires_at FROM leases WHERE expires_at > $1 ORDER BY key", &[&unix_now()])
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| Lease { key: r.get(0), holder: r.get(1), expires_at: r.get(2) })
+            .filter(|lease| lease.key.starts_with(prefix))
+            .collect())
     }
 }
 

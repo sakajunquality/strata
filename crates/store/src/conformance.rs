@@ -295,6 +295,15 @@ async fn leases(store: &dyn MetaStore) {
     assert!(store.try_lease(&key, "node-b", 0).await.unwrap());
     // An expired lease is up for grabs.
     assert!(store.try_lease(&key, "node-a", 60).await.unwrap());
+
+    // Listed by prefix while unexpired; others' leases may be listed too.
+    let other = format!("{key}/other");
+    assert!(store.try_lease(&other, "node-b", 0).await.unwrap());
+    let listed = store.list_leases(&key).await.unwrap();
+    assert_eq!(listed.iter().map(|lease| (lease.key.as_str(), lease.holder.as_str())).collect::<Vec<_>>(), [(key.as_str(), "node-a")]);
+    assert!(listed[0].expires_at > crate::meta::unix_now());
+    store.release_lease(&key, "node-a").await.unwrap();
+    assert!(store.list_leases(&key).await.unwrap().is_empty());
 }
 
 async fn events_and_deletion(store: &dyn MetaStore) {

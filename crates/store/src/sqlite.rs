@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use strata_git::Oid;
 
-use crate::meta::{new_repo, prefix_end, unix_now, Event, Garbage, MetaError, MetaStore, RefScope, RepoState, Txn};
+use crate::meta::{new_repo, prefix_end, unix_now, Event, Garbage, Lease, MetaError, MetaStore, RefScope, RepoState, Txn};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS repos (
@@ -323,6 +323,17 @@ impl MetaStore for SqliteMetaStore {
         self.run(move |conn| {
             conn.execute("DELETE FROM leases WHERE key = ?1 AND holder = ?2", params![key, holder])?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn list_leases(&self, prefix: &str) -> Result<Vec<Lease>, MetaError> {
+        let prefix = prefix.to_string();
+        self.run(move |conn| {
+            let mut stmt = conn.prepare("SELECT key, holder, expires_at FROM leases WHERE expires_at > ?1 ORDER BY key")?;
+            let rows = stmt.query_map([unix_now()], |r| Ok(Lease { key: r.get(0)?, holder: r.get(1)?, expires_at: r.get(2)? }))?;
+            let leases = rows.collect::<Result<Vec<_>, _>>()?;
+            Ok(leases.into_iter().filter(|lease| lease.key.starts_with(&prefix)).collect())
         })
         .await
     }
