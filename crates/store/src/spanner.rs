@@ -172,7 +172,86 @@ impl From<gcloud_spanner::row::Error> for MetaError {
 /// which a burst of pushes to one repository can outlast.
 const ABORT_PATIENCE: Duration = Duration::from_secs(30);
 
-type TxFuture<'tx, T> = Pin<Box<dyn Future<Output = Result<T, TxError>> + Send + 'tx>>;
+/// How many times a read is tried in all when Spanner fails it in a way that
+/// says nothing about the read itself, and how long to wait before the second
+/// try; each later wait is twice as long, plus up to as much again at random.
+/// Three tries wait at most 150ms in all.
+const READ_ATTEMPTS: u32 = 3;
+const READ_PAUSE: Duration = Duration::from_millis(25);
+
+/// Statuses that a read can fail with now and succeed with a moment later.
+/// The client library retries a call by itself only on `Unavailable` and
+/// `Unknown`, and not once the stream or session around it gave up.
+fn transient(code: Code) -> bool {
+    matches!(
+        code,
+        Code::Cancelled | Code::Unavailable | Code::DeadlineExceeded | Code::Aborted | Code::ResourceExhausted
+    )
+}
+
+/// A read's failure: the error it ends with, and the status it came from,
+/// if any, to decide whether to try again.
+struct ReadError {
+    code: Option<Code>,
+    error: MetaError,
+}
+
+impl From<Status> for ReadError {
+    fn from(status: Status) -> Self {
+        ReadError { code: Some(status.code()), error: status.into() }
+    }
+}
+
+impl From<gcloud_spanner::client::Error> for ReadError {
+    fn from(e: gcloud_spanner::client::Error) -> Self {
+        let code = match &e {
+            gcloud_spanner::client::Error::GRPC(status)
+            | gcloud_spanner::client::Error::InvalidSession(SessionError::GRPC(status)) => Some(status.code()),
+            _ => None,
+        };
+        ReadError { code, error: e.into() }
+    }
+}
+
+impl From<gcloud_spanner::row::Error> for ReadError {
+    fn from(e: gcloud_spanner::row::Error) -> Self {
+        ReadError { code: None, error: e.into() }
+    }
+}
+
+impl From<TxError> for ReadError {
+    fn from(e: TxError) -> Self {
+        let code = e.try_as().map(Status::code);
+        ReadError { code, error: e.into() }
+    }
+}
+
+/// Runs the read `f`, again while it fails with a transient status, for up
+/// to `READ_ATTEMPTS` tries in all. Only for reads: a write that failed may
+/// still have been applied. Read-write transactions are rerun on aborts by
+/// [`SpannerMetaStore::transact`] instead.
+async fn retry_read<T, F, Fut>(call: &str, mut pause: Duration, mut f: F) -> Result<T, MetaError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, ReadError>>,
+{
+    let mut attempt = 1;
+    loop {
+        match f().await {
+            Ok(value) => return Ok(value),
+            Err(ReadError { code: Some(code), error }) if transient(code) && attempt < READ_ATTEMPTS => {
+                tracing::warn!(call, ?code, attempt, %error, "metadata read failed, trying again");
+                let jitter = uuid::Uuid::new_v4().as_u128() % pause.as_millis().max(1);
+                tokio::time::sleep(pause + Duration::from_millis(jitter as u64)).await;
+                pause *= 2;
+                attempt += 1;
+            }
+            Err(e) => return Err(e.error),
+        }
+    }
+}
+
+type TxFuture<'tx, T>= Pin<Box<dyn Future<Output = Result<T, TxError>> + Send + 'tx>>;
 
 pub struct SpannerMetaStore {
     client: Client,
@@ -243,13 +322,99 @@ impl SpannerMetaStore {
     }
 
     async fn tables(&self) -> Result<Vec<String>, MetaError> {
-        let mut tx = self.client.single().await?;
-        let mut rows = tx.query(Statement::new("SELECT table_name FROM information_schema.tables WHERE table_schema = ''")).await?;
-        let mut tables = Vec::new();
-        while let Some(row) = rows.next().await? {
-            tables.push(row.column(0)?);
+        retry_read("tables", READ_PAUSE, || async {
+            let mut tx = self.client.single().await?;
+            let mut rows = tx.query(Statement::new("SELECT table_name FROM information_schema.tables WHERE table_schema = ''")).await?;
+            let mut tables = Vec::new();
+            while let Some(row) = rows.next().await? {
+                tables.push(row.column(0)?);
+            }
+            Ok(tables)
+        })
+        .await
+    }
+
+    async fn read_repo(&self, name: &str, scope: &RefScope) -> Result<Option<RepoState>, ReadError> {
+        // One snapshot, so that refs and packs belong together.
+        let mut tx = self.client.read_only_transaction().await?;
+        let Some(row) = tx
+            .read_row(
+                "repos",
+                &["pool_id", "head", "epoch", "refs_version"],
+                Key::new(&name),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let pool_id: String = row.column(0)?;
+        let head: String = row.column(1)?;
+        let mut refs = read_refs(&mut tx, name, scope).await?;
+        if *scope != RefScope::All && !refs.contains_key(&head) {
+            // The ref HEAD points at comes whatever was asked for.
+            refs.append(&mut read_refs(&mut tx, name, &RefScope::Names(vec![head.clone()])).await?);
         }
-        Ok(tables)
+        let packs = read_packs(&mut tx, &pool_id).await?;
+        Ok(Some(RepoState {
+            name: name.to_string(),
+            pool_id,
+            head,
+            refs,
+            packs: packs.into_iter().map(|(id, _)| id).collect(),
+            epoch: row.column::<i64>(2)? as u64,
+            refs_version: row.column::<i64>(3)? as u64,
+        }))
+    }
+
+    async fn read_repo_names(&self) -> Result<Vec<String>, ReadError> {
+        let mut tx = self.client.single().await?;
+        let mut rows = tx
+            .query(Statement::new("SELECT repo FROM repos ORDER BY repo"))
+            .await?;
+        let mut names = Vec::new();
+        while let Some(row) = rows.next().await? {
+            names.push(row.column(0)?);
+        }
+        Ok(names)
+    }
+
+    async fn read_garbage(&self, removed_before: i64) -> Result<Vec<Garbage>, ReadError> {
+        let mut stmt =
+            Statement::new("SELECT pool_id, pack_id FROM garbage WHERE removed_at < @before");
+        stmt.add_param("before", &removed_before);
+        let mut tx = self.client.single().await?;
+        let mut rows = tx.query(stmt).await?;
+        let mut garbage = Vec::new();
+        while let Some(row) = rows.next().await? {
+            garbage.push(Garbage {
+                pool_id: row.column(0)?,
+                pack_id: row.column(1)?,
+            });
+        }
+        Ok(garbage)
+    }
+
+    async fn read_events(&self, micros: i64, id: &str, limit: usize) -> Result<Vec<Event>, ReadError> {
+        let mut stmt = Statement::new(
+            "SELECT UNIX_MICROS(committed_at), event_id, repo, created_at, payload FROM events
+             WHERE committed_at > TIMESTAMP_MICROS(@micros) OR (committed_at = TIMESTAMP_MICROS(@micros) AND event_id > @id)
+             ORDER BY committed_at, event_id LIMIT @limit",
+        );
+        stmt.add_param("micros", &micros);
+        stmt.add_param("id", &id);
+        stmt.add_param("limit", &(limit as i64));
+        let mut tx = self.client.single().await?;
+        let mut rows = tx.query(stmt).await?;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next().await? {
+            events.push(Event {
+                cursor: format!("{}.{}", row.column::<i64>(0)?, row.column::<String>(1)?),
+                repo: row.column(2)?,
+                created_at: row.column(3)?,
+                payload: row.column(4)?,
+            });
+        }
+        Ok(events)
     }
 }
 
@@ -323,47 +488,11 @@ impl MetaStore for SpannerMetaStore {
     }
 
     async fn get_repo(&self, name: &str, scope: &RefScope) -> Result<Option<RepoState>, MetaError> {
-        // One snapshot, so that refs and packs belong together.
-        let mut tx = self.client.read_only_transaction().await?;
-        let Some(row) = tx
-            .read_row(
-                "repos",
-                &["pool_id", "head", "epoch", "refs_version"],
-                Key::new(&name),
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-        let pool_id: String = row.column(0)?;
-        let head: String = row.column(1)?;
-        let mut refs = read_refs(&mut tx, name, scope).await?;
-        if *scope != RefScope::All && !refs.contains_key(&head) {
-            // The ref HEAD points at comes whatever was asked for.
-            refs.append(&mut read_refs(&mut tx, name, &RefScope::Names(vec![head.clone()])).await?);
-        }
-        let packs = read_packs(&mut tx, &pool_id).await?;
-        Ok(Some(RepoState {
-            name: name.to_string(),
-            pool_id,
-            head,
-            refs,
-            packs: packs.into_iter().map(|(id, _)| id).collect(),
-            epoch: row.column::<i64>(2)? as u64,
-            refs_version: row.column::<i64>(3)? as u64,
-        }))
+        retry_read("get_repo", READ_PAUSE, || self.read_repo(name, scope)).await
     }
 
     async fn list_repos(&self) -> Result<Vec<String>, MetaError> {
-        let mut tx = self.client.single().await?;
-        let mut rows = tx
-            .query(Statement::new("SELECT repo FROM repos ORDER BY repo"))
-            .await?;
-        let mut names = Vec::new();
-        while let Some(row) = rows.next().await? {
-            names.push(row.column(0)?);
-        }
-        Ok(names)
+        retry_read("list_repos", READ_PAUSE, || self.read_repo_names()).await
     }
 
     async fn commit(&self, name: &str, txn: Txn) -> Result<(), MetaError> {
@@ -472,19 +601,7 @@ impl MetaStore for SpannerMetaStore {
     }
 
     async fn list_garbage(&self, removed_before: i64) -> Result<Vec<Garbage>, MetaError> {
-        let mut stmt =
-            Statement::new("SELECT pool_id, pack_id FROM garbage WHERE removed_at < @before");
-        stmt.add_param("before", &removed_before);
-        let mut tx = self.client.single().await?;
-        let mut rows = tx.query(stmt).await?;
-        let mut garbage = Vec::new();
-        while let Some(row) = rows.next().await? {
-            garbage.push(Garbage {
-                pool_id: row.column(0)?,
-                pack_id: row.column(1)?,
-            });
-        }
-        Ok(garbage)
+        retry_read("list_garbage", READ_PAUSE, || self.read_garbage(removed_before)).await
     }
 
     async fn purge_garbage(&self, garbage: &Garbage) -> Result<(), MetaError> {
@@ -569,26 +686,7 @@ impl MetaStore for SpannerMetaStore {
                 (micros.parse().map_err(|_| MetaError::BadCursor)?, id.to_string())
             }
         };
-        let mut stmt = Statement::new(
-            "SELECT UNIX_MICROS(committed_at), event_id, repo, created_at, payload FROM events
-             WHERE committed_at > TIMESTAMP_MICROS(@micros) OR (committed_at = TIMESTAMP_MICROS(@micros) AND event_id > @id)
-             ORDER BY committed_at, event_id LIMIT @limit",
-        );
-        stmt.add_param("micros", &micros);
-        stmt.add_param("id", &id);
-        stmt.add_param("limit", &(limit as i64));
-        let mut tx = self.client.single().await?;
-        let mut rows = tx.query(stmt).await?;
-        let mut events = Vec::new();
-        while let Some(row) = rows.next().await? {
-            events.push(Event {
-                cursor: format!("{}.{}", row.column::<i64>(0)?, row.column::<String>(1)?),
-                repo: row.column(2)?,
-                created_at: row.column(3)?,
-                payload: row.column(4)?,
-            });
-        }
-        Ok(events)
+        retry_read("list_events", READ_PAUSE, || self.read_events(micros, &id, limit)).await
     }
 
     async fn purge_events(&self, created_before: i64) -> Result<(), MetaError> {
@@ -606,9 +704,57 @@ impl MetaStore for SpannerMetaStore {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
 
     use super::*;
+
+    /// A read that fails with `failures` in turn, then returns how many tries it took.
+    async fn read_failing(failures: &[Code]) -> (Result<u32, MetaError>, u32) {
+        let tries = AtomicU32::new(0);
+        let result = retry_read("test", Duration::ZERO, || async {
+            let n = tries.fetch_add(1, Ordering::SeqCst);
+            match failures.get(n as usize) {
+                Some(code) => Err(Status::new(*code, "injected").into()),
+                None => Ok(n + 1),
+            }
+        })
+        .await;
+        (result, tries.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn a_read_is_tried_again_after_a_transient_status() {
+        assert_eq!(read_failing(&[]).await.0.unwrap(), 1);
+        assert_eq!(read_failing(&[Code::Cancelled]).await.0.unwrap(), 2);
+        assert_eq!(read_failing(&[Code::Unavailable, Code::DeadlineExceeded]).await.0.unwrap(), 3);
+        assert_eq!(read_failing(&[Code::Aborted, Code::ResourceExhausted]).await.0.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_read_gives_up_with_the_last_error_after_three_tries() {
+        let (result, tries) = read_failing(&[Code::Cancelled; 5]).await;
+        assert_eq!(tries, READ_ATTEMPTS);
+        let Err(MetaError::Backend(message)) = result else { panic!("expected a backend error") };
+        assert_eq!(message, "spanner: Cancelled: injected");
+    }
+
+    #[tokio::test]
+    async fn a_read_is_not_tried_again_after_other_errors() {
+        for code in [Code::InvalidArgument, Code::NotFound, Code::PermissionDenied, Code::Internal] {
+            let (result, tries) = read_failing(&[code]).await;
+            assert!(result.is_err());
+            assert_eq!(tries, 1, "{code:?}");
+        }
+        let tries = AtomicU32::new(0);
+        let result: Result<(), MetaError> = retry_read("test", Duration::ZERO, || async {
+            tries.fetch_add(1, Ordering::SeqCst);
+            Err(TxError::Meta(MetaError::BadCursor).into())
+        })
+        .await;
+        assert!(matches!(result, Err(MetaError::BadCursor)));
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
+    }
 
     /// Needs the emulator: set SPANNER_EMULATOR_HOST, and STRATA_TEST_SPANNER
     /// to an existing database's path (scripts/meta-test.sh does).
