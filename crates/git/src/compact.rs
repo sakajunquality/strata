@@ -118,13 +118,19 @@ pub fn compact<W: Write>(sources: &PackSet, out: W, options: &CompactOptions<'_>
     // get reused, these decide what each object will depend on.
     let mut new_bases: HashMap<Oid, Oid> = HashMap::new();
     let threads = std::thread::available_parallelism().map_or(1, usize::from).min(MAX_DELTA_THREADS);
-    for window in plan.chunks(DELTA_WINDOW) {
+    let mut start = 0;
+    while start < plan.len() {
         // Which objects of the window to try as new deltas, decided in order
         // as if every try succeeds: a try that fails then only makes later
-        // decisions more careful than they had to be, never less.
+        // decisions more careful than they had to be, never less. The window
+        // ends early once it has enough tries, so that the deltas made wait
+        // for little memory however large the objects.
         let mut tries: Vec<(usize, Oid, Oid)> = Vec::new();
-        let mut objects = Vec::with_capacity(window.len());
-        for (at, &(pack_number, offset, position)) in window.iter().enumerate() {
+        let mut objects = Vec::new();
+        for (at, &(pack_number, offset, position)) in plan[start..].iter().take(DELTA_WINDOW).enumerate() {
+            if tries.len() == MAX_WINDOW_TRIES {
+                break;
+            }
             let pack = &packs[pack_number];
             let oid = pack.index().oid_at(position as usize);
             let kind = pack.kind_at(offset)?;
@@ -137,6 +143,8 @@ pub fn compact<W: Write>(sources: &PackSet, out: W, options: &CompactOptions<'_>
             }
             objects.push((oid, kind));
         }
+        let window = &plan[start..start + objects.len()];
+        start += objects.len();
 
         // Making a delta means rebuilding both objects and comparing them:
         // most of a compaction's work, and independent from one object to
@@ -182,6 +190,9 @@ pub fn compact<W: Write>(sources: &PackSet, out: W, options: &CompactOptions<'_>
 /// Objects decided on, and written, a window at a time: enough to keep every
 /// thread busy, few enough that the deltas made wait for little memory.
 const DELTA_WINDOW: usize = 4096;
+/// Tries per window: each delta made may be up to 8 MiB (half the largest
+/// object compared), and all of a window's wait to be written.
+const MAX_WINDOW_TRIES: usize = 128;
 const MAX_DELTA_THREADS: usize = 8;
 
 /// The entries for `tries` (place in window, object, base), in the same
