@@ -237,10 +237,11 @@ pub(crate) async fn handle(app: &App, granted: &Granted, body: Body, every: bool
         },
     };
 
-    hold_back(app, &scope, &mut repo).await?;
-    // Resolved once, against this snapshot: a retry below checks the refs
-    // against these values, and a ref deleted meanwhile is not created again.
+    // Resolved once, against the snapshot the push was first read with: what
+    // follows (the wait for compaction, a retry) checks the refs against
+    // these values, and a ref deleted meanwhile is not created again.
     let (commands, unseen) = resolve_unseen(app, &repo, &commands, every);
+    hold_back(app, &scope, &mut repo).await?;
 
     // If objects were pruned from the pool while this push was being checked,
     // the checks are void: run them again against the pool as it is now.
