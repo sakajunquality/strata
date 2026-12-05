@@ -360,7 +360,7 @@ async fn route(app: &App, method: Method, uri: &Uri, headers: &HeaderMap, body: 
             }
             Some("git-receive-pack") => {
                 let granted = auth::authorize_git(app, auth::Presented::by_http(headers), name, Access::Write).await?;
-                let every = headers.get("strata-push-refs").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"all"));
+                let every = shows_every_ref(headers);
                 let repo = app.meta.get_repo(&granted.repo, &receive_pack::shown(app, every)).await?;
                 if repo.is_none() && !app.options.auto_create {
                     return Err(HttpError::not_found());
@@ -406,11 +406,18 @@ async fn route(app: &App, method: Method, uri: &Uri, headers: &HeaderMap, body: 
         if headers.contains_key(header::CONTENT_ENCODING) {
             return Err(HttpError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "compressed push bodies are not supported"));
         }
-        let result = receive_pack::handle(app, &granted, body).await?;
+        let every = shows_every_ref(headers);
+        let result = receive_pack::handle(app, &granted, body, every).await?;
         return Ok(git_response("receive-pack-result", result));
     }
 
     Err(HttpError::not_found())
+}
+
+/// Whether a push over HTTP asks to be shown every ref, with the header
+/// `Strata-Push-Refs: all`, see [`Options::push_refs_recent`].
+fn shows_every_ref(headers: &HeaderMap) -> bool {
+    headers.get("strata-push-refs").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"all"))
 }
 
 fn json(status: StatusCode, value: serde_json::Value) -> Response {
