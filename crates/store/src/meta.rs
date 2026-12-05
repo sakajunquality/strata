@@ -38,7 +38,8 @@ pub enum RefScope {
     /// The refs whose names start with one of these.
     Prefixes(Vec<String>),
     /// The refs created or moved at this time (Unix seconds) or later. A ref
-    /// last written before its store kept these times counts as recent.
+    /// last written before its store kept these times (or by a node that did
+    /// not keep them) is not among them.
     UpdatedSince(i64),
 }
 
@@ -244,7 +245,7 @@ impl MetaStore for MemoryMetaStore {
         let repos = self.repos.lock().unwrap();
         let Some(repo) = repos.get(name) else { return Ok(None) };
         let updated = self.updated.lock().unwrap();
-        let written = |name: &String| updated.get(&(repo.name.clone(), name.clone())).copied().unwrap_or(i64::MAX);
+        let written = |name: &String| updated.get(&(repo.name.clone(), name.clone())).copied().unwrap_or(i64::MIN);
         let selected = repo
             .refs
             .iter()

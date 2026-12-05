@@ -2223,7 +2223,7 @@ async fn a_push_is_shown_only_the_refs_written_lately() {
         git(&work, &["init", "-q", "-b", "main"]);
         std::fs::write(work.join("a.txt"), "base\n").unwrap();
         let first = commit_on(&work, 1, "base");
-        for branch in ["topic", "stale", "gone"] {
+        for branch in ["topic", "stale", "gone", "later"] {
             git(&work, &["branch", branch]);
         }
         git(&work, &["tag", "-a", "-m", "first", "v1"]);
@@ -2244,11 +2244,11 @@ async fn a_push_is_shown_only_the_refs_written_lately() {
                 curl.args(["-H", "Strata-Push-Refs: all"]);
             }
             let body = String::from_utf8(curl.output().unwrap().stdout).unwrap();
-            let names = ["refs/heads/gone", "refs/heads/main", "refs/heads/stale", "refs/heads/topic", "refs/tags/v1"];
+            let names = ["refs/heads/gone", "refs/heads/later", "refs/heads/main", "refs/heads/stale", "refs/heads/topic", "refs/tags/v1"];
             names.into_iter().filter(|name| body.contains(&format!(" {name}"))).collect::<Vec<_>>().join(" ")
         };
         assert_eq!(shown(false), "refs/heads/main");
-        assert_eq!(shown(true), "refs/heads/gone refs/heads/main refs/heads/stale refs/heads/topic refs/tags/v1");
+        assert_eq!(shown(true), "refs/heads/gone refs/heads/later refs/heads/main refs/heads/stale refs/heads/topic refs/tags/v1");
 
         // A branch the push was not shown can be fast-forwarded, and is shown again after.
         git(&work, &["checkout", "-q", "topic"]);
@@ -2261,6 +2261,14 @@ async fn a_push_is_shown_only_the_refs_written_lately() {
         // Pushing what is already there, unseen, changes nothing.
         git(&work, &["push", "-q", "origin", "v1", "stale"]);
         assert_eq!(remote("refs/heads/stale"), first);
+        // Nor alongside a fast-forward, in one push. (Kept in the same
+        // transaction, the unchanged ref counts as written again.)
+        git(&work, &["checkout", "-q", "later"]);
+        std::fs::write(work.join("a.txt"), "later\n").unwrap();
+        let later = commit_on(&work, 4, "on later");
+        let tag = remote("refs/tags/v1");
+        git(&work, &["push", "-q", "origin", "v1", "later"]);
+        assert_eq!((remote("refs/tags/v1"), remote("refs/heads/later")), (tag, later));
 
         // Replacing one is refused, and the refusal says what to do.
         git(&work, &["checkout", "-q", "--orphan", "other"]);

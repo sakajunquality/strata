@@ -37,17 +37,9 @@ CREATE TABLE IF NOT EXISTS refs (
     updated_at BIGINT,
     PRIMARY KEY (repo, name)
 );
--- Refs that were there before count as written when the column was added:
--- recent for a while, then as old as they are.
-DO $$ BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM information_schema.columns
-        WHERE table_schema = current_schema() AND table_name = 'refs' AND column_name = 'updated_at'
-    ) THEN
-        ALTER TABLE refs ADD COLUMN updated_at BIGINT;
-        UPDATE refs SET updated_at = extract(epoch FROM now())::bigint;
-    END IF;
-END $$;
+-- Added without a default, so that no row is rewritten: refs from before
+-- have none, and count as old.
+ALTER TABLE refs ADD COLUMN IF NOT EXISTS updated_at BIGINT;
 -- Ref names are ordered byte by byte, so that the refs under a prefix are a
 -- range of the primary key. Tables created before this are changed over once.
 DO $$ BEGIN
@@ -253,7 +245,7 @@ impl MetaStore for PostgresMetaStore {
             RefScope::UpdatedSince(at) => {
                 since = *at;
                 (
-                    format!("SELECT name, oid FROM refs WHERE repo = $1 AND (updated_at IS NULL OR updated_at >= $2 OR name = {HEAD})"),
+                    format!("SELECT name, oid FROM refs WHERE repo = $1 AND (updated_at >= $2 OR name = {HEAD})"),
                     vec![&name, &since],
                 )
             }

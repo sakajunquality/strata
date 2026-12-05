@@ -52,14 +52,11 @@ CREATE TABLE IF NOT EXISTS events (
 );
 ";
 
-/// Columns added after the first version, for databases created before
-/// them, each with what fills it in for the rows already there.
-const MIGRATIONS: &[(&str, Option<&str>)] = &[
-    ("ALTER TABLE repos ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0", None),
-    ("ALTER TABLE repos ADD COLUMN refs_version INTEGER NOT NULL DEFAULT 0", None),
-    // Refs that were there before count as written when the column was added:
-    // recent for a while, then as old as they are.
-    ("ALTER TABLE refs ADD COLUMN updated_at INTEGER", Some("UPDATE refs SET updated_at = ?1 WHERE updated_at IS NULL")),
+/// Columns added after the first version, for databases created before them.
+const MIGRATIONS: &[&str] = &[
+    "ALTER TABLE repos ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE repos ADD COLUMN refs_version INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE refs ADD COLUMN updated_at INTEGER",
 ];
 
 impl From<rusqlite::Error> for MetaError {
@@ -77,13 +74,9 @@ impl SqliteMetaStore {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
-        for (migration, backfill) in MIGRATIONS {
+        for migration in MIGRATIONS {
             match conn.execute(migration, []) {
-                Ok(_) => {
-                    if let Some(backfill) = backfill {
-                        conn.execute(backfill, [unix_now()])?;
-                    }
-                }
+                Ok(_) => {}
                 Err(e) if e.to_string().contains("duplicate column") => {}
                 Err(e) => return Err(e.into()),
             }
@@ -126,7 +119,7 @@ fn load_repo(conn: &Connection, name: &str, scope: &RefScope) -> Result<Option<R
         RefScope::All => read("", &[])?,
         RefScope::UpdatedSince(since) => {
             let since = since.to_string();
-            read(" AND (name = ?2 OR updated_at IS NULL OR updated_at >= CAST(?3 AS INTEGER))", &[head.as_str(), since.as_str()])?
+            read(" AND (name = ?2 OR updated_at >= CAST(?3 AS INTEGER))", &[head.as_str(), since.as_str()])?
         }
         RefScope::Names(names) => {
             for wanted in names.iter().chain([&head]) {
@@ -377,10 +370,9 @@ mod tests {
         crate::conformance::check(Arc::new(SqliteMetaStore::open(":memory:").unwrap())).await;
     }
 
-    /// Refs kept before their write times were count as written when the
-    /// column was added.
+    /// Refs kept before their write times were are as old as can be.
     #[tokio::test]
-    async fn refs_from_before_write_times_are_recent_at_first() {
+    async fn refs_from_before_write_times_are_old() {
         let path = std::env::temp_dir().join(format!("strata-meta-{}.db", uuid::Uuid::new_v4().simple()));
         {
             let conn = Connection::open(&path).unwrap();
@@ -396,8 +388,9 @@ mod tests {
         let now = unix_now();
         let store = &store;
         let read = |since| async move { store.get_repo("r", &RefScope::UpdatedSince(since)).await.unwrap().unwrap().refs.into_keys().collect::<Vec<_>>() };
-        assert_eq!(read(now - 60).await, ["refs/heads/old"]);
-        assert!(read(now + 60).await.is_empty());
+        assert!(read(now - 60).await.is_empty());
+        assert!(read(i64::MIN).await.is_empty());
+        assert_eq!(store.get_repo("r", &RefScope::All).await.unwrap().unwrap().refs.len(), 1);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }

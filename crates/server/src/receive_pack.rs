@@ -400,15 +400,16 @@ async fn apply(
     let mut commands = commands.to_vec();
     let mut unseen = std::collections::HashSet::new();
     if app.options.push_refs_recent.is_some() {
-        commands.retain_mut(|c| match repo.refs.get(&c.name) {
-            Some(current) if c.old.is_zero() => {
+        for c in &mut commands {
+            if let Some(current) = repo.refs.get(&c.name).filter(|_| c.old.is_zero()) {
                 c.old = *current;
                 unseen.insert(c.name.clone());
-                c.new != *current
             }
-            _ => true,
-        });
-        if commands.is_empty() {
+        }
+        // Nothing moves: every ref already is as the push would have it, in
+        // the snapshot read. Otherwise the ones left as they are stay in the
+        // transaction, so that the push lands only if they still are.
+        if commands.iter().all(|c| c.old == c.new) {
             return Ok(Some(Ok(())));
         }
     }
@@ -468,7 +469,7 @@ async fn apply(
         Ok(changes) => changes,
         Err(e) => return Ok(Some(Err(Rejection::All(format!("missing necessary objects: {e}"))))),
     };
-    if let Some((c, _)) = commands.iter().zip(&changes).find(|(c, change)| unseen.contains(&c.name) && **change != "fast-forward") {
+    if let Some((c, _)) = commands.iter().zip(&changes).find(|(c, change)| unseen.contains(&c.name) && c.old != c.new && **change != "fast-forward") {
         let reason = "already exists, and this push does not fast-forward it: the server lists only recently changed refs to a push, \
                       so the client took it for new. To replace or delete it, push over HTTP with the header `Strata-Push-Refs: all`";
         return Ok(Some(Err(Rejection::Ref { name: c.name.clone(), reason: reason.into() })));

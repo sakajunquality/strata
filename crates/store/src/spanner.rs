@@ -92,16 +92,9 @@ const SCHEMA: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Columns added after their table was first created: table, column, the
-/// statement that adds it, and what fills it in for the rows already there.
-const COLUMNS: &[(&str, &str, &str, Option<&str>)] = &[(
-    "refs",
-    "updated_at",
-    "ALTER TABLE refs ADD COLUMN updated_at INT64",
-    // Refs that were there before count as written when the column was added:
-    // recent for a while, then as old as they are.
-    Some("UPDATE refs SET updated_at = @now WHERE updated_at IS NULL"),
-)];
+/// Columns added after their table was first created: table, column, and
+/// the statement that adds it. Rows from before have none.
+const COLUMNS: &[(&str, &str, &str)] = &[("refs", "updated_at", "ALTER TABLE refs ADD COLUMN updated_at INT64")];
 
 fn backend(e: impl std::fmt::Display) -> MetaError {
     MetaError::Backend(format!("spanner: {e}"))
@@ -290,11 +283,9 @@ impl SpannerMetaStore {
             .flat_map(|(_, statements)| statements.iter().map(|s| s.to_string()))
             .collect();
         // Tables created just now have every column already.
-        let mut backfills = Vec::new();
-        for (table, column, statement, backfill) in COLUMNS {
+        for (table, column, statement) in COLUMNS {
             if existing.iter().any(|t| t == table) && !store.has_column(table, column).await? {
                 missing.push(statement.to_string());
-                backfills.extend(*backfill);
             }
         }
         if !missing.is_empty() {
@@ -310,13 +301,8 @@ impl SpannerMetaStore {
                     operation.wait(None).await?;
                 }
                 // Another node got there first; it is still creating them.
-                Err(status) if status.code() == Code::AlreadyExists || status.message().contains("Duplicate name") => {}
+                Err(status) if status.code() == Code::AlreadyExists || status.message().contains("Duplicate") => {}
                 Err(status) => return Err(status.into()),
-            }
-            for backfill in backfills {
-                let mut stmt = Statement::new(backfill);
-                stmt.add_param("now", &unix_now());
-                store.client.partitioned_update(stmt).await?;
             }
         }
         Ok(store)
@@ -507,7 +493,7 @@ async fn read_refs(tx: &mut Transaction, repo: &str, scope: &RefScope) -> Result
         }
         RefScope::UpdatedSince(since) => {
             let mut stmt = Statement::new(
-                "SELECT name, oid FROM refs WHERE repo = @repo AND (updated_at IS NULL OR updated_at >= @since)",
+                "SELECT name, oid FROM refs WHERE repo = @repo AND updated_at >= @since",
             );
             stmt.add_param("since", since);
             stmt
