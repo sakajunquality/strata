@@ -2357,3 +2357,38 @@ async fn unseen_tags_stay_where_they_are_and_hooks_hear_only_what_moves() {
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_naming_a_ref_twice_is_refused() {
+    let (base, _app) = start_with(Options { auto_create: true, compact_at: usize::MAX, ..Options::default() }).await;
+    tokio::task::spawn_blocking(move || {
+        let url = format!("{base}/acme/twice.git");
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        git(&work, &["init", "-q", "-b", "main"]);
+        std::fs::write(work.join("a.txt"), "base\n").unwrap();
+        let first = commit_on(&work, 1, "base");
+        git(&work, &["push", "-q", &url, "main"]);
+
+        // What git never sends: the same ref twice, the second leaving it as it is.
+        let zero = "0".repeat(40);
+        let mut body = Vec::new();
+        strata_git::pktline::write(&mut body, format!("{zero} {first} refs/heads/x\0report-status\n"));
+        strata_git::pktline::write(&mut body, format!("{first} {first} refs/heads/x\n"));
+        strata_git::pktline::flush(&mut body);
+        let path = tmp.path().join("push");
+        std::fs::write(&path, body).unwrap();
+        let out = Command::new("curl")
+            .args(["-sf", "-H", "Content-Type: application/x-git-receive-pack-request", "--data-binary"])
+            .arg(format!("@{}", path.display()))
+            .arg(format!("{url}/git-receive-pack"))
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&out.stdout);
+        assert!(report.contains("ng refs/heads/x named more than once"), "{report}");
+        assert_eq!(git(&work, &["ls-remote", &url, "refs/heads/x"]), "");
+    })
+    .await
+    .unwrap();
+}

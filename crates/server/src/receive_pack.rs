@@ -1,5 +1,6 @@
 //! Push side. Every push is applied as one atomic metadata transaction.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -237,13 +238,16 @@ pub(crate) async fn handle(app: &App, granted: &Granted, body: Body, every: bool
     };
 
     hold_back(app, &scope, &mut repo).await?;
+    // Resolved once, against this snapshot: a retry below checks the refs
+    // against these values, and a ref deleted meanwhile is not created again.
+    let (commands, unseen) = resolve_unseen(app, &repo, &commands, every);
 
     // If objects were pruned from the pool while this push was being checked,
     // the checks are void: run them again against the pool as it is now.
     let mut uploaded = None;
     let mut result = Err(Rejection::All("the repository is being reorganised, try again".into()));
     for _ in 0..PUSH_ATTEMPTS {
-        match apply(app, &repo, granted.actor.as_deref(), &commands, every, pack.clone(), &mut uploaded).await? {
+        match apply(app, &repo, granted.actor.as_deref(), &commands, &unseen, pack.clone(), &mut uploaded).await? {
             Some(outcome) => {
                 result = outcome;
                 break;
@@ -312,6 +316,26 @@ async fn hold_back(app: &App, scope: &RefScope, repo: &mut RepoState) -> Result<
         }
     }
     Ok(())
+}
+
+/// A ref the push was not shown arrives as if it were new. It is taken as
+/// meant for the ref as it is in `repo`: the push may leave it where it is,
+/// or fast-forward a branch, checked in [`apply`]. Anything else would undo
+/// work the client never saw. (A client that was shown every ref meant what
+/// it said: a create.) Returns the commands with those old values, and the
+/// names of the refs that were resolved so.
+fn resolve_unseen(app: &App, repo: &RepoState, commands: &[Command], every: bool) -> (Vec<Command>, HashSet<String>) {
+    let mut commands = commands.to_vec();
+    let mut unseen = HashSet::new();
+    if app.options.push_refs_recent.is_some() && !every {
+        for c in &mut commands {
+            if let Some(current) = repo.refs.get(&c.name).filter(|_| c.old.is_zero()) {
+                c.old = *current;
+                unseen.insert(c.name.clone());
+            }
+        }
+    }
+    (commands, unseen)
 }
 
 /// The application's answer to a pre-receive question.
@@ -388,7 +412,7 @@ async fn apply(
     repo: &RepoState,
     actor: Option<&str>,
     commands: &[Command],
-    every: bool,
+    unseen: &HashSet<String>,
     pack: Option<Arc<dyn PackData>>,
     uploaded: &mut Option<String>,
 ) -> Result<Option<Result<(), Rejection>>, HttpError> {
@@ -396,21 +420,11 @@ async fn apply(
         return Ok(Some(Err(Rejection::Ref { name: bad.name.clone(), reason: "invalid ref name".into() })));
     }
 
-    // A ref the push was not shown arrives as if it were new. Take it as meant
-    // for the ref as it is: the push may leave it where it is, or fast-forward
-    // a branch, checked below. Anything else would undo work the client never
-    // saw. (A client that was shown every ref meant what it said: a create.)
-    let mut commands = commands.to_vec();
-    let mut unseen = std::collections::HashSet::new();
-    if app.options.push_refs_recent.is_some() && !every {
-        for c in &mut commands {
-            if let Some(current) = repo.refs.get(&c.name).filter(|_| c.old.is_zero()) {
-                c.old = *current;
-                unseen.insert(c.name.clone());
-            }
-        }
+    // Git never names a ref twice; what the hooks are told assumes it.
+    let mut named = HashSet::new();
+    if let Some(twice) = commands.iter().find(|c| !named.insert(c.name.as_str())) {
+        return Ok(Some(Err(Rejection::Ref { name: twice.name.clone(), reason: "named more than once in one push".into() })));
     }
-    let commands = &commands[..];
 
     // Whoever pushes from a stale view loses to the ref's current value anyway;
     // saying so now saves the work, and the hooks a question about a push that cannot land.
