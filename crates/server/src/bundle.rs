@@ -144,19 +144,34 @@ async fn current_bundle(app: &App, repo: &RepoState, only: Option<&str>) -> Resu
     }
     let key = (repo.pool_id.clone(), pack_id.clone(), repo.refs_version);
     let decision = app.bundle_checks.get_with(key, Default::default);
-    let decided = *decision
-        .get_or_try_init(|| async {
-            // A walk like a fetch's planning, and as many at once as those.
-            let _slot = app.fetch_plans.clone().acquire_owned().await.map_err(anyhow::Error::from)?;
-            let packs = app.packs.open(&repo.pool_id, &repo.packs).await?;
-            let current = tokio::task::spawn_blocking(move || still_reachable(&packs, &moved, &refs)).await.map_err(anyhow::Error::from)?;
-            let current = current.map_err(anyhow::Error::from)?;
-            if !current {
-                tracing::info!(repo = repo.name, pack = pack_id, "not offering the bundle: it holds history no ref reaches now, or more than could be checked");
-            }
-            Ok::<bool, HttpError>(current)
-        })
-        .await?;
+    if let Some(decided) = decision.get() {
+        return Ok(decided.then_some((pack_id, header)));
+    }
+    let packs = app.packs.open(&repo.pool_id, &repo.packs).await?;
+    let slots = app.fetch_plans.clone();
+    let (name, id) = (repo.name.clone(), pack_id.clone());
+    // On a task of its own, so that a client hanging up neither stops the
+    // check halfway (and has the next one start over) nor frees its slot
+    // while the walk goes on.
+    let check = tokio::spawn(async move {
+        decision
+            .get_or_try_init(|| async move {
+                // A walk like a fetch's planning, and as many at once as those.
+                let slot = slots.acquire_owned().await?;
+                let current = tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
+                    still_reachable(&packs, &moved, &refs)
+                })
+                .await??;
+                if !current {
+                    tracing::info!(repo = name, pack = id, "not offering the bundle: it holds history no ref reaches now, or more than could be checked");
+                }
+                anyhow::Ok(current)
+            })
+            .await
+            .copied()
+    });
+    let decided = check.await.map_err(anyhow::Error::from)??;
     Ok(decided.then_some((pack_id, header)))
 }
 

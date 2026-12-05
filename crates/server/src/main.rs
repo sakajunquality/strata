@@ -175,6 +175,7 @@ async fn run() -> anyhow::Result<()> {
                     && parsed.query().is_none()
                     && parsed.fragment().is_none()
                     && parsed.username().is_empty()
+                    && parsed.password().is_none()
             }),
             "--public-url must be an http(s) URL with a host and no query, such as https://git.example.com"
         );
