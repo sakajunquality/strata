@@ -200,18 +200,18 @@ impl App {
 }
 
 /// What maintenance is under way, on any node: the repositories being
-/// compacted (or imported into, which holds off compaction), and the sweep.
+/// compacted (or imported into, which holds off compaction). Sweeps are not
+/// listed: their claim is kept between them, and stopping one loses nothing.
 /// For a rolling update to wait on, so that it does not stop a node in the
 /// middle of a long compaction, which would have to start over elsewhere.
 async fn maintenance(app: &App) -> Result<Response, HttpError> {
-    let leases = app.meta.list_leases("").await?;
+    let leases = app.meta.list_leases("compact/").await?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let compacting: Vec<_> = leases
         .iter()
         .filter_map(|lease| Some(serde_json::json!({"repo": lease.key.strip_prefix("compact/")?, "holder": lease.holder, "expires_in": lease.expires_at - now})))
         .collect();
-    let sweeping = leases.iter().any(|lease| lease.key == "sweep");
-    Ok(axum::Json(serde_json::json!({"compacting": compacting, "sweeping": sweeping})).into_response())
+    Ok(axum::Json(serde_json::json!({"compacting": compacting})).into_response())
 }
 
 pub fn router(app: Arc<App>) -> Router {

@@ -2070,7 +2070,7 @@ async fn maintenance_under_way_on_any_node_is_listed() {
     assert_eq!(status, 401);
     let (status, idle) = get(url.clone(), Some("root-secret")).await.unwrap();
     assert_eq!(status, 200);
-    assert_eq!(json(&idle), serde_json::json!({"compacting": [], "sweeping": false}));
+    assert_eq!(json(&idle), serde_json::json!({"compacting": []}));
 
     // What a compaction on another node holds.
     assert!(app.meta.try_lease("compact/acme/big", "another node", 120).await.unwrap());

@@ -236,7 +236,11 @@ async fn run() -> anyhow::Result<()> {
 
     // Before listening, on either protocol: a platform sends traffic to a node once it listens.
     if app.options.role != Role::Maintain {
-        warm(&app, args.warm_repos, Duration::from_secs(args.warm_secs)).await;
+        // Told to stop meanwhile: stop, rather than finish loading for nothing.
+        tokio::select! {
+            _ = warm(&app, args.warm_repos, Duration::from_secs(args.warm_secs)) => {}
+            _ = wait(stopped.clone()) => {}
+        }
     }
     let ssh = match args.ssh_listen {
         None => None,
