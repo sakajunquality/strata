@@ -401,6 +401,11 @@ async fn read_request(input: &mut (impl AsyncRead + Unpin), limit: usize) -> Res
             Err(e) => return Err(e.into()),
         }
         let len = std::str::from_utf8(&header).ok().and_then(|h| usize::from_str_radix(h, 16).ok()).ok_or_else(malformed)?;
+        // Whole packets count, the flush that ends the request included, and
+        // before anything more is read.
+        if request.len() + len.max(4) > limit {
+            return Err(Stop::Refused(if limit == receive_pack::MAX_COMMANDS { receive_pack::too_many_commands() } else { "request too large".into() }));
+        }
         request.extend_from_slice(&header);
         match len {
             0 => return Ok((request.len() > 4).then(|| request.into())),
@@ -412,9 +417,6 @@ async fn read_request(input: &mut (impl AsyncRead + Unpin), limit: usize) -> Res
                 request.resize(at + len - 4, 0);
                 input.read_exact(&mut request[at..]).await?;
             }
-        }
-        if request.len() > limit {
-            return Err(Stop::Refused(if limit == receive_pack::MAX_COMMANDS { receive_pack::too_many_commands() } else { "request too large".into() }));
         }
     }
 }
@@ -500,8 +502,14 @@ async fn receive(app: &App, presented: Presented<'_>, path: &str, input: &mut (i
 
     // A client with nothing to push leaves after the list of refs.
     // A push names every ref it updates; a mirror of a large repository, hundreds of thousands.
-    let Some(commands) = read_request(input, receive_pack::MAX_COMMANDS).await? else {
-        return Ok(());
+    let commands = match read_request(input, receive_pack::MAX_COMMANDS).await {
+        Ok(Some(commands)) => commands,
+        Ok(None) => return Ok(()),
+        Err(Stop::Refused(reason)) => {
+            tracing::info!(repo = granted.repo.as_str(), "push refused: {reason}");
+            return Err(Stop::Refused(reason));
+        }
+        Err(e) => return Err(e),
     };
     // The same request as over HTTP is put together from the stream: the
     // commands, then the pack. Nothing marks the pack's end but the pack
@@ -656,6 +664,23 @@ mod tests {
 
     use super::*;
     use crate::Options;
+
+    #[tokio::test]
+    async fn a_request_is_read_up_to_its_limit_flush_included() {
+        let mut request = Vec::new();
+        for i in 0..100 {
+            strata_git::pktline::write(&mut request, format!("{} {} refs/heads/b{i}\n", "0".repeat(40), "1".repeat(40)));
+        }
+        strata_git::pktline::flush(&mut request);
+        let read = |limit: usize| {
+            let mut input = &request[..];
+            async move { read_request(&mut input, limit).await }
+        };
+        assert!(matches!(read(request.len()).await, Ok(Some(got)) if got.len() == request.len()));
+        for over in 1..=4 {
+            assert!(matches!(read(request.len() - over).await, Err(Stop::Refused(reason)) if reason == "request too large"), "{over}");
+        }
+    }
 
     #[test]
     fn commands_are_parsed_as_git_sends_them() {
