@@ -449,7 +449,8 @@ async fn upload(
 
 /// Answers one request of a fetch; `false` when that ends the conversation.
 async fn answer(app: &App, repo: &str, request: Bytes, output: &mut (impl AsyncWrite + Unpin)) -> Result<bool, Stop> {
-    match upload_pack::handle(app, repo, request).await {
+    // Over SSH, only a public URL says where to download a bundle from.
+    match upload_pack::handle(app, repo, request, app.options.public_url.as_deref()).await {
         Ok(body) => {
             let mut stream = body.into_data_stream();
             while let Some(chunk) = stream.next().await {

@@ -15,6 +15,7 @@ use bytes::Bytes;
 use strata_store::{MetaError, MetaStore, PackStore, RefScope, Txn};
 
 mod auth;
+mod bundle;
 mod compaction;
 mod content;
 mod hooks;
@@ -359,6 +360,16 @@ async fn route(app: &App, method: Method, uri: &Uri, headers: &HeaderMap, body: 
         };
     }
 
+    // Always with `.git`, as bundle-uri hands it out: a repository may have a
+    // directory named `bundle` in its name.
+    if let Some((name, pack_id)) = path.rsplit_once(".git/bundle/").filter(|(_, pack_id)| !pack_id.contains('/')) {
+        if method != Method::GET {
+            return Err(method_not_allowed());
+        }
+        let granted = auth::authorize_git(app, auth::Presented::by_http(headers), repo_name(name)?, Access::Read).await?;
+        return bundle::serve(app, &granted.repo, pack_id).await;
+    }
+
     if let Some(name) = path.strip_suffix("/git-upload-pack") {
         if method != Method::POST {
             return Err(method_not_allowed());
@@ -369,7 +380,7 @@ async fn route(app: &App, method: Method, uri: &Uri, headers: &HeaderMap, body: 
             .map_err(|_| HttpError::new(StatusCode::PAYLOAD_TOO_LARGE, "fetch request too large"))?;
         let body = decode_body(headers, body)?;
         let response = if wants_v2(headers) {
-            upload_pack::handle(app, &granted.repo, body).await?
+            upload_pack::handle(app, &granted.repo, body, Some(&lfs::base_url(app, headers))).await?
         } else {
             let repo = app.meta.get_repo(&granted.repo, &RefScope::none()).await?.ok_or_else(HttpError::not_found)?;
             upload_pack::handle_v0(app, repo, body).await?

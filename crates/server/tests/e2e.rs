@@ -2084,3 +2084,69 @@ async fn maintenance_under_way_on_any_node_is_listed() {
     let (_, idle) = get(url, Some("root-secret")).await.unwrap();
     assert_eq!(json(&idle)["compacting"], serde_json::json!([]));
 }
+
+/// A clone that asks (`transfer.bundleURI`) starts from the bundle the last
+/// pruning compaction left, and fetches only what was pushed since.
+#[tokio::test(flavor = "multi_thread")]
+async fn clones_start_from_the_bundle_a_compaction_left() {
+    let options = Options { auto_create: true, compact_at: usize::MAX, ..Options::default() };
+    let (base, app) = start_with(options).await;
+    let url = format!("{base}/acme/bundled.git");
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+
+    let push = |root: std::path::PathBuf, url: String, from: u32, to: u32| {
+        tokio::task::spawn_blocking(move || {
+            let work = root.join("work");
+            if !work.exists() {
+                std::fs::create_dir_all(&work).unwrap();
+                git(&work, &["init", "-q", "-b", "main"]);
+            }
+            let mut last = String::new();
+            for n in from..=to {
+                let body: String = (0..500).map(|i| format!("version {n} line {i}\n")).collect();
+                std::fs::write(work.join("notes.txt"), body).unwrap();
+                last = commit_on(&work, n, &format!("commit {n}"));
+            }
+            git(&work, &["push", "-q", &url, "main"]);
+            last
+        })
+    };
+    let clone = |root: std::path::PathBuf, url: String, name: &'static str| {
+        tokio::task::spawn_blocking(move || {
+            git(&root, &["-c", "transfer.bundleURI=true", "clone", "-q", &url, name]);
+            let dir = root.join(name);
+            git(&dir, &["fsck", "--strict"]);
+            (git(&dir, &["rev-parse", "HEAD"]), git(&dir, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/bundles"]))
+        })
+    };
+
+    // No compaction yet, so no bundle: an ordinary clone.
+    let first = push(root.clone(), url.clone(), 1, 3).await.unwrap();
+    let (head, bundled) = clone(root.clone(), url.clone(), "before").await.unwrap();
+    assert_eq!(head, first);
+    assert_eq!(bundled, "");
+
+    compact(&app, "acme/bundled", true).await.unwrap().expect("a pack to rewrite");
+    let latest = push(root.clone(), url.clone(), 4, 5).await.unwrap();
+    let (head, bundled) = clone(root.clone(), url.clone(), "after").await.unwrap();
+    assert_eq!(head, latest);
+    assert_eq!(bundled, format!("refs/bundles/heads/main {first}"));
+
+    // What is downloaded is a plain git bundle, of the refs at compaction.
+    let repo = app.meta.get_repo("acme/bundled", &strata_store::RefScope::none()).await.unwrap().unwrap();
+    let file = root.join("downloaded.bundle");
+    let (bundle_url, path) = (format!("{url}/bundle/{}", repo.packs[0]), file.clone());
+    tokio::task::spawn_blocking(move || {
+        let fetched = Command::new("curl").args(["-sf", "-o"]).arg(&path).arg(&bundle_url).status().unwrap();
+        assert!(fetched.success());
+        let heads = git(&root.join("before"), &["bundle", "list-heads", path.to_str().unwrap()]);
+        assert!(heads.contains(&format!("{first} refs/heads/main")), "{heads}");
+        git(&root.join("before"), &["bundle", "verify", "-q", path.to_str().unwrap()]);
+        // Nothing but a pack's id is served under that name.
+        let refused = Command::new("curl").args(["-sf", "-o", "/dev/null"]).arg(format!("{url}/bundle/..%2Fsecret")).status().unwrap();
+        assert!(!refused.success());
+    })
+    .await
+    .unwrap();
+}

@@ -27,6 +27,7 @@ pub(crate) fn advertise() -> Vec<u8> {
     pktline::write(&mut out, format!("agent={AGENT}\n"));
     pktline::write(&mut out, "ls-refs=unborn\n");
     pktline::write(&mut out, "fetch=shallow filter\n");
+    pktline::write(&mut out, "bundle-uri\n");
     pktline::write(&mut out, "object-format=sha1\n");
     pktline::flush(&mut out);
     out
@@ -73,10 +74,13 @@ fn parse(body: &[u8]) -> Result<Request<'_>, HttpError> {
     Ok(Request { command, args })
 }
 
-pub(crate) async fn handle(app: &App, name: &str, body: Bytes) -> Result<Body, HttpError> {
+/// Answers a v2 command. `base`: where the server's HTTP URLs start, for the
+/// client that sent it (see [`crate::bundle::advertise`]).
+pub(crate) async fn handle(app: &App, name: &str, body: Bytes, base: Option<&str>) -> Result<Body, HttpError> {
     let request = parse(&body)?;
     match request.command {
         b"ls-refs" => Ok(ls_refs(app, name, &request.args).await?.into()),
+        b"bundle-uri" => Ok(crate::bundle::advertise(app, name, base).await?.into()),
         b"fetch" => {
             // A fetch names objects, not refs: none are read unless it turns out to name one.
             let repo = app.meta.get_repo(name, &RefScope::none()).await?.ok_or_else(HttpError::not_found)?;

@@ -317,6 +317,12 @@ async fn compact_leased(app: &App, name: &str, full: bool) -> anyhow::Result<Opt
     app.packs
         .finish_pack(&repo.pool_id, &pack_id, compacted.size, compacted.index, Some(compacted.graph), compacted.bitmaps)
         .await?;
+    if pruned && !repo.refs.is_empty() {
+        // Everything the refs reach, and nothing else: a bundle of them, once
+        // a header naming them is put in front. Clones start from it (see
+        // [`crate::bundle`]).
+        app.packs.put_bundle_header(&repo.pool_id, &pack_id, crate::bundle::header(&repo.refs, &repo.head)).await?;
+    }
 
     for _ in 0..COMMIT_ATTEMPTS {
         let mut txn = Txn { add_pack: Some(pack_id.clone()), remove_packs: replaced.clone(), ..Txn::default() };
