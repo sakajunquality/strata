@@ -1,5 +1,6 @@
 //! Push side. Every push is applied as one atomic metadata transaction.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +25,18 @@ const PUSH_ATTEMPTS: usize = 3;
 /// `no-thin` is deliberately absent: thin packs are completed on receipt.
 fn capabilities() -> String {
     format!("report-status delete-refs ofs-delta atomic object-format=sha1 agent={AGENT}")
+}
+
+/// The refs a push is shown, see [`crate::Options::push_refs_recent`].
+/// `every`: the client asked for all of them.
+pub(crate) fn shown(app: &App, every: bool) -> RefScope {
+    match app.options.push_refs_recent {
+        Some(recent) if !every => {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            RefScope::UpdatedSince(now.saturating_sub(recent).as_secs() as i64)
+        }
+        _ => RefScope::All,
+    }
 }
 
 /// What opens a push over HTTP.
@@ -52,6 +65,7 @@ pub(crate) fn advertise_refs(repo: Option<&RepoState>) -> Vec<u8> {
     out
 }
 
+#[derive(Clone)]
 struct Command {
     old: Oid,
     new: Oid,
@@ -179,7 +193,8 @@ pub(crate) async fn spool(app: &App, first: Bytes, mut body: BodyDataStream) -> 
     Ok(Some(blocking(move || SpooledPack::open(&file)).await??))
 }
 
-pub(crate) async fn handle(app: &App, granted: &Granted, body: Body) -> Result<Vec<u8>, HttpError> {
+/// `every`: the client was shown every ref, see [`shown`].
+pub(crate) async fn handle(app: &App, granted: &Granted, body: Body, every: bool) -> Result<Vec<u8>, HttpError> {
     let name = granted.repo.as_str();
     let mut body = body.into_data_stream();
     let mut head = BytesMut::new();
@@ -222,6 +237,10 @@ pub(crate) async fn handle(app: &App, granted: &Granted, body: Body) -> Result<V
         },
     };
 
+    // Resolved once, against the snapshot the push was first read with: what
+    // follows (the wait for compaction, a retry) checks the refs against
+    // these values, and a ref deleted meanwhile is not created again.
+    let (commands, unseen) = resolve_unseen(app, &repo, &commands, every);
     hold_back(app, &scope, &mut repo).await?;
 
     // If objects were pruned from the pool while this push was being checked,
@@ -229,7 +248,7 @@ pub(crate) async fn handle(app: &App, granted: &Granted, body: Body) -> Result<V
     let mut uploaded = None;
     let mut result = Err(Rejection::All("the repository is being reorganised, try again".into()));
     for _ in 0..PUSH_ATTEMPTS {
-        match apply(app, &repo, granted.actor.as_deref(), &commands, pack.clone(), &mut uploaded).await? {
+        match apply(app, &repo, granted.actor.as_deref(), &commands, &unseen, pack.clone(), &mut uploaded).await? {
             Some(outcome) => {
                 result = outcome;
                 break;
@@ -298,6 +317,26 @@ async fn hold_back(app: &App, scope: &RefScope, repo: &mut RepoState) -> Result<
         }
     }
     Ok(())
+}
+
+/// A ref the push was not shown arrives as if it were new. It is taken as
+/// meant for the ref as it is in `repo`: the push may leave it where it is,
+/// or fast-forward a branch, checked in [`apply`]. Anything else would undo
+/// work the client never saw. (A client that was shown every ref meant what
+/// it said: a create.) Returns the commands with those old values, and the
+/// names of the refs that were resolved so.
+fn resolve_unseen(app: &App, repo: &RepoState, commands: &[Command], every: bool) -> (Vec<Command>, HashSet<String>) {
+    let mut commands = commands.to_vec();
+    let mut unseen = HashSet::new();
+    if app.options.push_refs_recent.is_some() && !every {
+        for c in &mut commands {
+            if let Some(current) = repo.refs.get(&c.name).filter(|_| c.old.is_zero()) {
+                c.old = *current;
+                unseen.insert(c.name.clone());
+            }
+        }
+    }
+    (commands, unseen)
 }
 
 /// The application's answer to a pre-receive question.
@@ -374,6 +413,7 @@ async fn apply(
     repo: &RepoState,
     actor: Option<&str>,
     commands: &[Command],
+    unseen: &HashSet<String>,
     pack: Option<Arc<dyn PackData>>,
     uploaded: &mut Option<String>,
 ) -> Result<Option<Result<(), Rejection>>, HttpError> {
@@ -381,10 +421,22 @@ async fn apply(
         return Ok(Some(Err(Rejection::Ref { name: bad.name.clone(), reason: "invalid ref name".into() })));
     }
 
+    // Git never names a ref twice; what the hooks are told assumes it.
+    let mut named = HashSet::new();
+    if let Some(twice) = commands.iter().find(|c| !named.insert(c.name.as_str())) {
+        return Ok(Some(Err(Rejection::Ref { name: twice.name.clone(), reason: "named more than once in one push".into() })));
+    }
+
     // Whoever pushes from a stale view loses to the ref's current value anyway;
     // saying so now saves the work, and the hooks a question about a push that cannot land.
     if let Some(stale) = commands.iter().find(|c| repo.refs.get(&c.name).copied().unwrap_or(Oid::ZERO) != c.old) {
         return Ok(Some(Err(Rejection::Ref { name: stale.name.clone(), reason: "ref changed concurrently, fetch first".into() })));
+    }
+    // Nothing moves: every ref already is as the push would have it, in the
+    // snapshot read. Otherwise the ones left as they are stay in the
+    // transaction, so that the push lands only if they still are.
+    if !unseen.is_empty() && commands.iter().all(|c| c.old == c.new) {
+        return Ok(Some(Ok(())));
     }
 
     let existing = app.packs.open(&repo.pool_id, &repo.packs).await?;
@@ -435,9 +487,20 @@ async fn apply(
         Ok(changes) => changes,
         Err(e) => return Ok(Some(Err(Rejection::All(format!("missing necessary objects: {e}"))))),
     };
+    // As git has it, a tag does not move without being forced, not even forward.
+    let refused = |c: &Command, change: &str| c.old != c.new && (change != "fast-forward" || c.name.starts_with("refs/tags/"));
+    if let Some((c, _)) = commands.iter().zip(&changes).find(|(c, change)| unseen.contains(&c.name) && refused(c, change)) {
+        let reason = "already exists, and this push does not fast-forward it: the server lists only recently changed refs to a push, \
+                      so the client took it for new. To replace or delete it, push over HTTP with the header `Strata-Push-Refs: all`";
+        return Ok(Some(Err(Rejection::Ref { name: c.name.clone(), reason: reason.into() })));
+    }
+    // What the hooks and the event feed are told about: the refs that move.
+    // One the push leaves as it is changes nothing to ask about.
+    let moving = |c: &&Command| c.old != c.new;
     let updates: Vec<serde_json::Value> = commands
         .iter()
         .zip(&changes)
+        .filter(|(c, _)| moving(c))
         .map(|(c, change)| {
             let hex = |oid: Oid| (!oid.is_zero()).then(|| oid.to_string());
             serde_json::json!({ "ref": c.name, "old": hex(c.old), "new": hex(c.new), "change": change })
@@ -449,7 +512,7 @@ async fn apply(
     if let Some(url) = &app.options.pre_receive_url {
         // The question also shows the commits each update brings, so that
         // rules can be about them: who signed, who wrote, what they say.
-        let moves: Vec<(Oid, Oid)> = commands.iter().map(|c| (c.old, c.new)).collect();
+        let moves: Vec<(Oid, Oid)> = commands.iter().filter(moving).map(|c| (c.old, c.new)).collect();
         let brought = blocking(move || moves.iter().map(|(old, new)| new_commits(&pushed, &before, old, new)).collect::<Result<Vec<_>, HttpError>>()).await??;
         let mut asked = updates.clone();
         for (update, (commits, truncated)) in asked.iter_mut().zip(brought) {

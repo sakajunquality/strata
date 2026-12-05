@@ -33,8 +33,13 @@ CREATE TABLE IF NOT EXISTS refs (
     repo TEXT NOT NULL REFERENCES repos (name) ON DELETE CASCADE,
     name TEXT COLLATE "C" NOT NULL,
     oid  TEXT NOT NULL,
+    -- When the ref was last written, Unix seconds. NULL: before this was kept.
+    updated_at BIGINT,
     PRIMARY KEY (repo, name)
 );
+-- Added without a default, so that no row is rewritten: refs from before
+-- have none, and count as old.
+ALTER TABLE refs ADD COLUMN IF NOT EXISTS updated_at BIGINT;
 -- Ref names are ordered byte by byte, so that the refs under a prefix are a
 -- range of the primary key. Tables created before this are changed over once.
 DO $$ BEGIN
@@ -107,8 +112,8 @@ BEGIN
         RETURN 'packs';
     END IF;
 
-    INSERT INTO refs (repo, name, oid) SELECT p_repo, * FROM unnest(p_set_names, p_set_oids)
-        ON CONFLICT (repo, name) DO UPDATE SET oid = excluded.oid;
+    INSERT INTO refs (repo, name, oid, updated_at) SELECT p_repo, n, o, p_now FROM unnest(p_set_names, p_set_oids) AS u(n, o)
+        ON CONFLICT (repo, name) DO UPDATE SET oid = excluded.oid, updated_at = excluded.updated_at;
     DELETE FROM refs WHERE repo = p_repo AND name = ANY(p_deleted);
     DELETE FROM packs WHERE pool_id = v_pool AND pack_id = ANY(p_remove_packs);
     INSERT INTO garbage (pool_id, pack_id, removed_at) SELECT v_pool, pack_id, p_now FROM unnest(p_remove_packs) AS pack_id
@@ -230,12 +235,19 @@ impl MetaStore for PostgresMetaStore {
         // The three are sent together and answered together. The ref HEAD
         // points at comes whatever was asked for.
         const HEAD: &str = "(SELECT head FROM repos WHERE name = $1)";
-        let (names, low, high);
+        let (names, low, high, since);
         let (sql, params): (String, Vec<&(dyn tokio_postgres::types::ToSql + Sync)>) = match scope {
             RefScope::All => ("SELECT name, oid FROM refs WHERE repo = $1".into(), vec![&name]),
             RefScope::Names(wanted) => {
                 names = wanted.iter().map(String::as_str).collect::<Vec<&str>>();
                 (format!("SELECT name, oid FROM refs WHERE repo = $1 AND (name = ANY($2) OR name = {HEAD})"), vec![&name, &names])
+            }
+            RefScope::UpdatedSince(at) => {
+                since = *at;
+                (
+                    format!("SELECT name, oid FROM refs WHERE repo = $1 AND (updated_at >= $2 OR name = {HEAD})"),
+                    vec![&name, &since],
+                )
             }
             RefScope::Prefixes(prefixes) => {
                 // Names are ordered byte by byte, so a prefix is a range of the primary key.

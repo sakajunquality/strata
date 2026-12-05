@@ -2210,3 +2210,185 @@ async fn a_repository_named_bundle_is_fetched_and_pushed() {
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_is_shown_only_the_refs_written_lately() {
+    let options = Options { auto_create: true, compact_at: usize::MAX, push_refs_recent: Some(Duration::from_secs(2)), ..Options::default() };
+    let (base, _app) = start_with(options).await;
+    tokio::task::spawn_blocking(move || {
+        let url = format!("{base}/acme/many.git");
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        git(&work, &["init", "-q", "-b", "main"]);
+        std::fs::write(work.join("a.txt"), "base\n").unwrap();
+        let first = commit_on(&work, 1, "base");
+        for branch in ["topic", "stale", "gone", "later"] {
+            git(&work, &["branch", branch]);
+        }
+        git(&work, &["tag", "-a", "-m", "first", "v1"]);
+        git(&work, &["remote", "add", "origin", &url]);
+        git(&work, &["push", "-q", "origin", "--all"]);
+        git(&work, &["push", "-q", "origin", "--tags"]);
+        let remote = |name: &str| git(&work, &["ls-remote", "origin", name]).split('\t').next().unwrap_or_default().to_string();
+        fn every<'a>(args: &[&'a str]) -> Vec<&'a str> {
+            [&["-c", "http.extraHeader=Strata-Push-Refs: all"][..], args].concat()
+        }
+
+        // What a push is shown: as of now, only the ref HEAD points at.
+        std::thread::sleep(Duration::from_millis(3100));
+        let shown = |all: bool| {
+            let mut curl = Command::new("curl");
+            curl.args(["-sf", &format!("{url}/info/refs?service=git-receive-pack")]);
+            if all {
+                curl.args(["-H", "Strata-Push-Refs: all"]);
+            }
+            let body = String::from_utf8(curl.output().unwrap().stdout).unwrap();
+            let names = ["refs/heads/gone", "refs/heads/later", "refs/heads/main", "refs/heads/stale", "refs/heads/topic", "refs/tags/v1"];
+            names.into_iter().filter(|name| body.contains(&format!(" {name}"))).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(shown(false), "refs/heads/main");
+        assert_eq!(shown(true), "refs/heads/gone refs/heads/later refs/heads/main refs/heads/stale refs/heads/topic refs/tags/v1");
+
+        // A branch the push was not shown can be fast-forwarded, and is shown again after.
+        git(&work, &["checkout", "-q", "topic"]);
+        std::fs::write(work.join("a.txt"), "topic\n").unwrap();
+        let ahead = commit_on(&work, 2, "on topic");
+        git(&work, &["push", "-q", "origin", "topic"]);
+        assert_eq!(remote("refs/heads/topic"), ahead);
+        assert_eq!(shown(false), "refs/heads/main refs/heads/topic");
+
+        // Pushing what is already there, unseen, changes nothing.
+        git(&work, &["push", "-q", "origin", "v1", "stale"]);
+        assert_eq!(remote("refs/heads/stale"), first);
+        // Nor alongside a fast-forward, in one push. (Kept in the same
+        // transaction, the unchanged ref counts as written again.)
+        git(&work, &["checkout", "-q", "later"]);
+        std::fs::write(work.join("a.txt"), "later\n").unwrap();
+        let later = commit_on(&work, 4, "on later");
+        let tag = remote("refs/tags/v1");
+        git(&work, &["push", "-q", "origin", "v1", "later"]);
+        assert_eq!((remote("refs/tags/v1"), remote("refs/heads/later")), (tag, later));
+
+        // Replacing one is refused, and the refusal says what to do.
+        git(&work, &["checkout", "-q", "--orphan", "other"]);
+        std::fs::write(work.join("a.txt"), "unrelated\n").unwrap();
+        let unrelated = commit_on(&work, 3, "unrelated");
+        let refused = git_in(&work, &["push", "--force", "origin", "other:refs/heads/stale"]);
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("Strata-Push-Refs"), "{}", String::from_utf8_lossy(&refused.stderr));
+        assert_eq!(remote("refs/heads/stale"), first);
+
+        // Asked for every ref, force and delete work as anywhere else.
+        git(&work, &every(&["push", "-q", "--force", "origin", "other:refs/heads/stale"]));
+        assert_eq!(remote("refs/heads/stale"), unrelated);
+        assert!(!git_in(&work, &["push", "-q", "origin", "--delete", "gone"]).status.success());
+        git(&work, &every(&["push", "-q", "origin", "--delete", "gone"]));
+        assert_eq!(remote("refs/heads/gone"), "");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unseen_tags_stay_where_they_are_and_hooks_hear_only_what_moves() {
+    use axum::extract::State;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use serde_json::{json, Value};
+
+    // An application that refuses anything forced, and remembers what it was asked.
+    type Asked = Arc<std::sync::Mutex<Vec<Value>>>;
+    async fn pre_receive(State(asked): State<Asked>, Json(q): Json<Value>) -> Json<Value> {
+        let forced = q["updates"].as_array().unwrap().iter().any(|u| u["change"] == "forced");
+        asked.lock().unwrap().push(q);
+        Json(json!({ "allow": !forced, "message": "nothing is forced here" }))
+    }
+    let asked = Asked::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let application = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new().route("/pre-receive", post(pre_receive)).with_state(asked.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let options = Options {
+        auto_create: true,
+        compact_at: usize::MAX,
+        push_refs_recent: Some(Duration::from_secs(2)),
+        pre_receive_url: Some(format!("{application}/pre-receive")),
+        ..Options::default()
+    };
+    let (base, _app) = start_with(options).await;
+    let seen = asked.clone();
+    tokio::task::spawn_blocking(move || {
+        let url = format!("{base}/acme/tags.git");
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        git(&work, &["init", "-q", "-b", "main"]);
+        std::fs::write(work.join("a.txt"), "base\n").unwrap();
+        let first = commit_on(&work, 1, "base");
+        git(&work, &["branch", "topic"]);
+        git(&work, &["tag", "-a", "-m", "annotated", "v1"]);
+        git(&work, &["tag", "light"]);
+        git(&work, &["remote", "add", "origin", &url]);
+        git(&work, &["push", "-q", "origin", "--all"]);
+        git(&work, &["push", "-q", "origin", "--tags"]);
+        let remote = |name: &str| git(&work, &["ls-remote", "origin", name]).split('\t').next().unwrap_or_default().to_string();
+        std::thread::sleep(Duration::from_millis(3100));
+
+        // A tag the push was not shown does not move, not even forward.
+        git(&work, &["checkout", "-q", "topic"]);
+        std::fs::write(work.join("a.txt"), "topic\n").unwrap();
+        let ahead = commit_on(&work, 2, "on topic");
+        git(&work, &["tag", "-f", "light"]);
+        assert!(!git_in(&work, &["push", "origin", "light"]).status.success());
+        assert_eq!(remote("refs/tags/light"), first);
+
+        // An unchanged annotated tag beside a fast-forward: the application
+        // hears only of the branch, which is not forced.
+        seen.lock().unwrap().clear();
+        git(&work, &["push", "-q", "origin", "v1", "topic"]);
+        assert_eq!(remote("refs/heads/topic"), ahead);
+        let asked = seen.lock().unwrap();
+        let updates = asked[0]["updates"].as_array().unwrap();
+        assert_eq!(updates.len(), 1, "{updates:?}");
+        assert_eq!((updates[0]["ref"].as_str(), updates[0]["change"].as_str()), (Some("refs/heads/topic"), Some("fast-forward")));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_naming_a_ref_twice_is_refused() {
+    let (base, _app) = start_with(Options { auto_create: true, compact_at: usize::MAX, ..Options::default() }).await;
+    tokio::task::spawn_blocking(move || {
+        let url = format!("{base}/acme/twice.git");
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        git(&work, &["init", "-q", "-b", "main"]);
+        std::fs::write(work.join("a.txt"), "base\n").unwrap();
+        let first = commit_on(&work, 1, "base");
+        git(&work, &["push", "-q", &url, "main"]);
+
+        // What git never sends: the same ref twice, the second leaving it as it is.
+        let zero = "0".repeat(40);
+        let mut body = Vec::new();
+        strata_git::pktline::write(&mut body, format!("{zero} {first} refs/heads/x\0report-status\n"));
+        strata_git::pktline::write(&mut body, format!("{first} {first} refs/heads/x\n"));
+        strata_git::pktline::flush(&mut body);
+        let path = tmp.path().join("push");
+        std::fs::write(&path, body).unwrap();
+        let out = Command::new("curl")
+            .args(["-sf", "-H", "Content-Type: application/x-git-receive-pack-request", "--data-binary"])
+            .arg(format!("@{}", path.display()))
+            .arg(format!("{url}/git-receive-pack"))
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&out.stdout);
+        assert!(report.contains("ng refs/heads/x named more than once"), "{report}");
+        assert_eq!(git(&work, &["ls-remote", &url, "refs/heads/x"]), "");
+    })
+    .await
+    .unwrap();
+}

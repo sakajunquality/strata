@@ -95,6 +95,14 @@ pub struct Options {
     pub fetch_queue: Duration,
     /// What this node does besides answering requests, see [`Role`].
     pub role: Role,
+    /// If set, a push is shown only the refs written within this long, and
+    /// the one HEAD points at, instead of every ref. A push opens with the
+    /// refs it is shown, however few it changes; with tens of thousands of
+    /// branches that list is most of a small push. A ref the client was not
+    /// shown arrives as if it were new: it may then only be fast-forwarded,
+    /// and git refuses to delete it or force it. Over HTTP a client can ask
+    /// for every ref with the header `Strata-Push-Refs: all`.
+    pub push_refs_recent: Option<Duration>,
 }
 
 /// Whether a node does the background work (compaction, and deleting what
@@ -154,6 +162,7 @@ impl Default for Options {
             max_fetch_plans: std::thread::available_parallelism().map_or(4, usize::from),
             fetch_queue: Duration::from_secs(120),
             role: Role::All,
+            push_refs_recent: None,
         }
     }
 }
@@ -351,8 +360,8 @@ async fn route(app: &App, method: Method, uri: &Uri, headers: &HeaderMap, body: 
             }
             Some("git-receive-pack") => {
                 let granted = auth::authorize_git(app, auth::Presented::by_http(headers), name, Access::Write).await?;
-                // A push opens with every ref: the protocol has no way to ask for some.
-                let repo = app.meta.get_repo(&granted.repo, &RefScope::All).await?;
+                let every = shows_every_ref(headers);
+                let repo = app.meta.get_repo(&granted.repo, &receive_pack::shown(app, every)).await?;
                 if repo.is_none() && !app.options.auto_create {
                     return Err(HttpError::not_found());
                 }
@@ -397,11 +406,18 @@ async fn route(app: &App, method: Method, uri: &Uri, headers: &HeaderMap, body: 
         if headers.contains_key(header::CONTENT_ENCODING) {
             return Err(HttpError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "compressed push bodies are not supported"));
         }
-        let result = receive_pack::handle(app, &granted, body).await?;
+        let every = shows_every_ref(headers);
+        let result = receive_pack::handle(app, &granted, body, every).await?;
         return Ok(git_response("receive-pack-result", result));
     }
 
     Err(HttpError::not_found())
+}
+
+/// Whether a push over HTTP asks to be shown every ref, with the header
+/// `Strata-Push-Refs: all`, see [`Options::push_refs_recent`].
+fn shows_every_ref(headers: &HeaderMap) -> bool {
+    headers.get("strata-push-refs").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"all"))
 }
 
 fn json(status: StatusCode, value: serde_json::Value) -> Response {

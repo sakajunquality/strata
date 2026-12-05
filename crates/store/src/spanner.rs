@@ -48,7 +48,8 @@ const SCHEMA: &[(&str, &[&str])] = &[
         &["CREATE TABLE refs (
             repo STRING(MAX) NOT NULL,
             name STRING(MAX) NOT NULL,
-            oid  STRING(64) NOT NULL
+            oid  STRING(64) NOT NULL,
+            updated_at INT64
         ) PRIMARY KEY (repo, name), INTERLEAVE IN PARENT repos ON DELETE CASCADE"],
     ),
     (
@@ -90,6 +91,10 @@ const SCHEMA: &[(&str, &[&str])] = &[
         ],
     ),
 ];
+
+/// Columns added after their table was first created: table, column, and
+/// the statement that adds it. Rows from before have none.
+const COLUMNS: &[(&str, &str, &str)] = &[("refs", "updated_at", "ALTER TABLE refs ADD COLUMN updated_at INT64")];
 
 fn backend(e: impl std::fmt::Display) -> MetaError {
     MetaError::Backend(format!("spanner: {e}"))
@@ -272,13 +277,19 @@ impl SpannerMetaStore {
         let client = Client::new(database, config).await?;
         let store = SpannerMetaStore { client };
         let existing = store.tables().await?;
-        let missing: Vec<String> = SCHEMA
+        let mut missing: Vec<String> = SCHEMA
             .iter()
             .filter(|(table, _)| !existing.iter().any(|t| t == table))
             .flat_map(|(_, statements)| statements.iter().map(|s| s.to_string()))
             .collect();
+        // Tables created just now have every column already.
+        for (table, column, statement) in COLUMNS {
+            if existing.iter().any(|t| t == table) && !store.has_column(table, column).await? {
+                missing.push(statement.to_string());
+            }
+        }
         if !missing.is_empty() {
-            tracing::info!(database, "creating metadata tables");
+            tracing::info!(database, "creating metadata tables and columns");
             let mut admin = AdminClientConfig::default();
             if !emulated {
                 admin = admin.with_auth().await.map_err(backend)?;
@@ -290,11 +301,25 @@ impl SpannerMetaStore {
                     operation.wait(None).await?;
                 }
                 // Another node got there first; it is still creating them.
-                Err(status) if status.code() == Code::AlreadyExists || status.message().contains("Duplicate name") => {}
+                Err(status) if status.code() == Code::AlreadyExists || status.message().contains("Duplicate") => {}
                 Err(status) => return Err(status.into()),
             }
         }
         Ok(store)
+    }
+
+    async fn has_column(&self, table: &str, column: &str) -> Result<bool, MetaError> {
+        retry_read("columns", READ_PAUSE, || async {
+            let mut tx = self.client.single().await?;
+            let mut stmt = Statement::new(
+                "SELECT 1 FROM information_schema.columns WHERE table_schema = '' AND table_name = @table AND column_name = @column",
+            );
+            stmt.add_param("table", &table);
+            stmt.add_param("column", &column);
+            let mut rows = tx.query(stmt).await?;
+            Ok(rows.next().await?.is_some())
+        })
+        .await
     }
 
     /// Runs `f` in a read-write transaction, again from the start for as
@@ -466,6 +491,13 @@ async fn read_refs(tx: &mut Transaction, repo: &str, scope: &RefScope) -> Result
             }
             return Ok(refs);
         }
+        RefScope::UpdatedSince(since) => {
+            let mut stmt = Statement::new(
+                "SELECT name, oid FROM refs WHERE repo = @repo AND updated_at >= @since",
+            );
+            stmt.add_param("since", since);
+            stmt
+        }
         RefScope::Prefixes(prefixes) => {
             // Each is a range of the primary key.
             let mut stmt = Statement::new(
@@ -558,12 +590,13 @@ impl MetaStore for SpannerMetaStore {
                             .into());
                         }
                     }
+                    let now = unix_now();
                     for (ref_name, new) in final_refs(&txn.ref_updates) {
                         writes.push(match new {
                             Some(oid) => insert_or_update(
                                 "refs",
-                                &["repo", "name", "oid"],
-                                &[&name, &ref_name, &oid.to_string()],
+                                &["repo", "name", "oid", "updated_at"],
+                                &[&name, &ref_name, &oid.to_string(), &now],
                             ),
                             None => delete("refs", Key::composite(&[&name, &ref_name])),
                         });
