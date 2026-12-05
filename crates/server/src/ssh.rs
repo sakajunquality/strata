@@ -223,25 +223,90 @@ impl Messages for ChannelReadHalf {
 /// of a fetch, and a push's pack waits its turn.
 const INPUT_BUFFER: usize = 64 << 10;
 
+/// What is held besides, when the input is not read: the session's messages
+/// are read all the same, to notice the client leave. (A session's messages
+/// queue up in front of its closing, and one not read holds up the whole
+/// connection, its loss included.)
+const INPUT_HELD: usize = 1 << 20;
+
+/// What a session's input is for, and so what to make of a client that sends
+/// more than is read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Input {
+    /// A fetch: nothing comes after its request while it is answered, so a
+    /// client that sends more than [`INPUT_HELD`] unread is taken to have
+    /// gone.
+    Requests,
+    /// A push: its pack can be any size. Past [`INPUT_HELD`], the session
+    /// waits until the input is read, as long as the push is held.
+    Stream,
+}
+
 /// Reads a session's messages as they come, rather than only when a request
 /// is wanted: what the client sends is handed on as the input, and a client
 /// that closes its session, or whose connection is lost, is noticed even
 /// while nothing is read from it, as while its fetch waits for a slot or is
 /// planned. The end of its input alone is not leaving: a client may say all
 /// it has to say and still wait for the answer.
-fn watch_session(mut messages: impl Messages) -> (DuplexStream, Gone) {
+fn watch_session(mut messages: impl Messages, kind: Input) -> (DuplexStream, Gone) {
     let (mut pipe, input) = tokio::io::duplex(INPUT_BUFFER);
     let (left, gone) = watch::channel(false);
     tokio::spawn(async move {
-        let mut open = true;
+        // Received, not yet in the pipe.
+        let mut held: std::collections::VecDeque<Bytes> = std::collections::VecDeque::new();
+        let mut held_bytes = 0usize;
+        // Whether the input is still read, and whether it has ended.
+        let (mut open, mut ended) = (true, false);
         loop {
-            match messages.next().await {
-                // A failed write: the input is no longer read, but the client may still leave.
-                Some(ChannelMsg::Data { data }) if open => open = pipe.write_all(&data).await.is_ok(),
-                Some(ChannelMsg::Eof) => {
-                    let _ = pipe.shutdown().await;
-                    open = false;
+            if open && held_bytes > INPUT_HELD && kind == Input::Stream {
+                // Wait for the input to be read, as a pipe would make a writer.
+                while let Some(data) = held.pop_front() {
+                    held_bytes -= data.len();
+                    if pipe.write_all(&data).await.is_err() {
+                        open = false;
+                        break;
+                    }
                 }
+            }
+            if !open {
+                held.clear();
+                held_bytes = 0;
+            }
+            if open && ended && held.is_empty() {
+                let _ = pipe.shutdown().await;
+                open = false;
+            }
+            let message = match held.front().cloned() {
+                Some(data) if open => tokio::select! {
+                    // A write takes what fits, or nothing if dropped.
+                    wrote = pipe.write(&data) => {
+                        match wrote {
+                            Ok(n) => {
+                                held_bytes -= n;
+                                if n == data.len() {
+                                    held.pop_front();
+                                } else {
+                                    held[0] = data.slice(n..);
+                                }
+                            }
+                            Err(_) => open = false,
+                        }
+                        continue;
+                    }
+                    message = messages.next() => message,
+                },
+                _ => messages.next().await,
+            };
+            match message {
+                Some(ChannelMsg::Data { data }) if open && !ended => {
+                    held_bytes += data.len();
+                    held.push_back(data);
+                    if held_bytes > INPUT_HELD && kind == Input::Requests {
+                        // Not a client git would make: it is not waited for.
+                        break;
+                    }
+                }
+                Some(ChannelMsg::Eof) => ended = true,
                 Some(ChannelMsg::Close) | None => break,
                 Some(_) => {}
             }
@@ -275,7 +340,11 @@ impl Gone {
 async fn run(app: Arc<App>, channel: Channel<Msg>, command: String, key: Option<String>, v2: bool) {
     let started = Instant::now();
     let (read, write) = channel.split();
-    let (mut input, mut gone) = watch_session(read);
+    let kind = match parse_command(&command) {
+        Some((Service::Receive, _)) => Input::Stream,
+        _ => Input::Requests,
+    };
+    let (mut input, mut gone) = watch_session(read, kind);
     let mut output = write.make_writer();
     let presented = Presented { authorization: None, ssh_key: key.as_deref() };
     // git-lfs asks over SSH where large files go, and for something to show there.
@@ -621,7 +690,7 @@ mod tests {
     #[tokio::test]
     async fn a_client_that_has_said_all_it_will_is_still_there_until_it_closes() {
         let (tx, rx) = mpsc::channel(8);
-        let (mut input, mut gone) = watch_session(rx);
+        let (mut input, mut gone) = watch_session(rx, Input::Requests);
         tx.send(ChannelMsg::Data { data: Bytes::from_static(b"0000") }).await.unwrap();
         tx.send(ChannelMsg::Eof).await.unwrap();
         let mut read = Vec::new();
@@ -633,10 +702,56 @@ mod tests {
 
         // A connection that is lost closes nothing first.
         let (tx, rx) = mpsc::channel::<ChannelMsg>(8);
-        let (_input, mut gone) = watch_session(rx);
+        let (_input, mut gone) = watch_session(rx, Input::Requests);
         assert!(!settles(&mut gone).await);
         drop(tx);
         assert!(settles(&mut gone).await);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_is_noticed_even_with_its_input_unread() {
+        // More than the pipe holds, nobody reading it, then the client leaves.
+        let chunk = Bytes::from(vec![b'x'; 16 << 10]);
+        let (tx, rx) = mpsc::channel(8);
+        let (_input, mut gone) = watch_session(rx, Input::Requests);
+        for _ in 0..(INPUT_BUFFER * 4) / chunk.len() {
+            tx.send(ChannelMsg::Data { data: chunk.clone() }).await.unwrap();
+        }
+        assert!(!settles(&mut gone).await);
+        tx.send(ChannelMsg::Close).await.unwrap();
+        assert!(settles(&mut gone).await);
+
+        // A fetch's client that keeps sending what is not read is not waited for.
+        let (tx, rx) = mpsc::channel(8);
+        let (_input, mut gone) = watch_session(rx, Input::Requests);
+        let flood = tokio::spawn(async move {
+            while tx.send(ChannelMsg::Data { data: chunk.clone() }).await.is_ok() {}
+        });
+        assert!(tokio::time::timeout(Duration::from_secs(5), gone.wait()).await.is_ok());
+        flood.abort();
+    }
+
+    #[tokio::test]
+    async fn a_push_gets_all_its_input_in_order() {
+        let (tx, rx) = mpsc::channel(8);
+        let (mut input, _gone) = watch_session(rx, Input::Stream);
+        let sent: Vec<u8> = (0..(3 << 20) as u32).map(|i| (i % 251) as u8).collect();
+        let sending = tokio::spawn({
+            let sent = sent.clone();
+            async move {
+                for piece in sent.chunks(40_000) {
+                    tx.send(ChannelMsg::Data { data: Bytes::copy_from_slice(piece) }).await.unwrap();
+                }
+                tx.send(ChannelMsg::Eof).await.unwrap();
+                tx
+            }
+        });
+        // Read slowly at first, so that input is held and then waited on.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut read = Vec::new();
+        input.read_to_end(&mut read).await.unwrap();
+        assert!(read == sent, "{} bytes read of {}", read.len(), sent.len());
+        drop(sending.await.unwrap());
     }
 
     #[tokio::test]
@@ -656,7 +771,7 @@ mod tests {
         pktline::flush(&mut request);
         let (tx, rx) = mpsc::channel(8);
         tx.send(ChannelMsg::Data { data: request.into() }).await.unwrap();
-        let (mut input, mut gone) = watch_session(rx);
+        let (mut input, mut gone) = watch_session(rx, Input::Requests);
 
         let fetching = tokio::spawn({
             let app = app.clone();
