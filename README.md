@@ -303,7 +303,7 @@ CI triggers and audit logs are built from this, with whatever retries they need.
 | `POST /api/repos/<id>/merge` | Merge a revision into a branch: as a merge commit, squashed into one commit, or rebased. |
 | `POST /api/repos/<id>/import` | Take in a bundle: its objects, and every ref in it. |
 | `GET /api/events` | The feed above. |
-| `GET /api/maintenance` | What maintenance is under way on any node: `{"compacting": [{"repo", "holder", "expires_in"}], "sweeping": false}`. A rolling update of maintenance nodes can wait for `compacting` to empty, so that a long compaction is not stopped and started over. |
+| `GET /api/maintenance` | What maintenance is under way on any node: `{"compacting": [{"repo", "holder", "expires_in"}], "sweeping": false}`. A rolling update of maintenance nodes can wait for `compacting` to empty, so that a long compaction is not stopped and started over. It is a snapshot: a compaction may start just after it, and stopping the node then loses only the work just begun. |
 | `GET /healthz` | Liveness, without credentials. |
 | `GET /readyz` | Readiness, without credentials: 503 while the metadata store cannot be reached. |
 | `GET /metrics` | What the node counts and times, for Prometheus. See below. |
