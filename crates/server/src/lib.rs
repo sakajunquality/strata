@@ -222,8 +222,8 @@ pub fn router(app: Arc<App>) -> Router {
 }
 
 pub(crate) struct HttpError {
-    status: StatusCode,
-    message: String,
+    pub(crate) status: StatusCode,
+    pub(crate) message: String,
 }
 
 impl HttpError {

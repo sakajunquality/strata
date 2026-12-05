@@ -390,7 +390,7 @@ async fn finish(app: &App, write: russh::ChannelWriteHalf<Msg>, mut output: impl
 /// One request of a client: packets up to and including a flush. `None` when
 /// the client has nothing more to ask, which it says with a lone flush or by
 /// closing its side.
-async fn read_request(input: &mut (impl AsyncRead + Unpin)) -> Result<Option<Bytes>, Stop> {
+async fn read_request(input: &mut (impl AsyncRead + Unpin), limit: usize) -> Result<Option<Bytes>, Stop> {
     let malformed = || Stop::Refused("malformed request".into());
     let mut request = Vec::new();
     loop {
@@ -413,8 +413,8 @@ async fn read_request(input: &mut (impl AsyncRead + Unpin)) -> Result<Option<Byt
                 input.read_exact(&mut request[at..]).await?;
             }
         }
-        if request.len() > MAX_FETCH_REQUEST {
-            return Err(Stop::Refused("request too large".into()));
+        if request.len() > limit {
+            return Err(Stop::Refused(if limit == receive_pack::MAX_COMMANDS { receive_pack::too_many_commands() } else { "request too large".into() }));
         }
     }
 }
@@ -442,7 +442,7 @@ async fn upload(
     let bundles = app.options.public_url.as_ref().map(|base| format!("{base}/{}.git/bundle", repo_name(path).unwrap_or_default()));
     output.write_all(&upload_pack::advertise()).await?;
     output.flush().await?;
-    while let Some(request) = read_request(input).await? {
+    while let Some(request) = read_request(input, MAX_FETCH_REQUEST).await? {
         if !gone.unless(answer(app, &granted.repo, bundles.as_deref(), request, output)).await?? {
             break;
         }
@@ -499,7 +499,8 @@ async fn receive(app: &App, presented: Presented<'_>, path: &str, input: &mut (i
     drop(repo);
 
     // A client with nothing to push leaves after the list of refs.
-    let Some(commands) = read_request(input).await? else {
+    // A push names every ref it updates; a mirror of a large repository, hundreds of thousands.
+    let Some(commands) = read_request(input, receive_pack::MAX_COMMANDS).await? else {
         return Ok(());
     };
     // The same request as over HTTP is put together from the stream: the
