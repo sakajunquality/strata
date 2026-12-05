@@ -293,7 +293,7 @@ mod tests {
     use super::*;
     use crate::pack::tests::{blob, open, pack_of};
     use crate::pack::index_pack;
-    use crate::walk::{self, plan_fetch, Filter, ShallowPlan};
+    use crate::walk::{self, plan_fetch, Filter, ShallowPlan, ShallowRequest};
     use crate::PackFile;
 
     #[test]
@@ -496,6 +496,45 @@ mod tests {
         let none = ShallowPlan::default();
         let stopped = walk::plan_fetch_until(&history.packs, &[history.commits[2]], &[], &none, &Filter::default(), &|| true);
         assert!(matches!(stopped, Err(crate::Error::Stopped)));
+    }
+
+    #[test]
+    fn a_shallow_plan_stops_when_asked_to() {
+        let history = history();
+        let tip = [history.commits[2]];
+        let requests = [
+            ShallowRequest { depth: Some(2), ..ShallowRequest::default() },
+            ShallowRequest { depth: Some(1), relative: true, client_shallow: vec![history.commits[2]], ..ShallowRequest::default() },
+            ShallowRequest { since: Some(150), ..ShallowRequest::default() },
+            ShallowRequest { not: vec![history.commits[0]], ..ShallowRequest::default() },
+        ];
+        for request in &requests {
+            assert!(walk::plan_shallow_until(&history.packs, &tip, request, &walk::never).is_ok(), "{request:?}");
+            let stopped = walk::plan_shallow_until(&history.packs, &tip, request, &|| true);
+            assert!(matches!(stopped, Err(crate::Error::Stopped)), "{request:?}");
+        }
+
+        // A long line is looked at now and then on the way, not at every commit.
+        let mut objects = Vec::new();
+        let mut commits: Vec<Oid> = Vec::new();
+        let root = tree(&[]);
+        for i in 0..600i64 {
+            let parents: Vec<Oid> = commits.last().copied().into_iter().collect();
+            let made = commit(root.oid(), &parents, 1000 + i);
+            commits.push(made.oid());
+            objects.push(made);
+        }
+        objects.push(root);
+        let packs = PackSet::new(vec![open(&pack_of(&objects), &PackSet::default())]);
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let count = || {
+            asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            false
+        };
+        let request = ShallowRequest { since: Some(0), ..ShallowRequest::default() };
+        walk::plan_shallow_until(&packs, &[*commits.last().unwrap()], &request, &count).unwrap();
+        let asked = asked.into_inner();
+        assert!((2..=10).contains(&asked), "asked {asked} times");
     }
 
     #[test]

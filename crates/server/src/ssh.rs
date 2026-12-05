@@ -10,6 +10,7 @@
 //! for by itself. A push is the one protocol there is.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -22,11 +23,11 @@ use flate2::{Decompress, FlushDecompress, Status};
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{Auth, ChannelOpenHandle, Config, Handler, Msg, PublicKeyOffer, Server, Session, VerifiedPublicKey};
-use russh::{Channel, ChannelId};
+use russh::{Channel, ChannelId, ChannelMsg, ChannelReadHalf};
 use strata_git::pktline::{self, Pkt, Reader};
 use strata_store::RefScope;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 
@@ -207,10 +208,74 @@ impl From<HttpError> for Stop {
     }
 }
 
+/// Where a session's messages come from: its channel, or a test's list.
+trait Messages: Send + 'static {
+    fn next(&mut self) -> impl Future<Output = Option<ChannelMsg>> + Send;
+}
+
+impl Messages for ChannelReadHalf {
+    async fn next(&mut self) -> Option<ChannelMsg> {
+        self.wait().await
+    }
+}
+
+/// Room for what a client sends ahead of being read: more than any request
+/// of a fetch, and a push's pack waits its turn.
+const INPUT_BUFFER: usize = 64 << 10;
+
+/// Reads a session's messages as they come, rather than only when a request
+/// is wanted: what the client sends is handed on as the input, and a client
+/// that closes its session, or whose connection is lost, is noticed even
+/// while nothing is read from it, as while its fetch waits for a slot or is
+/// planned. The end of its input alone is not leaving: a client may say all
+/// it has to say and still wait for the answer.
+fn watch_session(mut messages: impl Messages) -> (DuplexStream, Gone) {
+    let (mut pipe, input) = tokio::io::duplex(INPUT_BUFFER);
+    let (left, gone) = watch::channel(false);
+    tokio::spawn(async move {
+        let mut open = true;
+        loop {
+            match messages.next().await {
+                // A failed write: the input is no longer read, but the client may still leave.
+                Some(ChannelMsg::Data { data }) if open => open = pipe.write_all(&data).await.is_ok(),
+                Some(ChannelMsg::Eof) => {
+                    let _ = pipe.shutdown().await;
+                    open = false;
+                }
+                Some(ChannelMsg::Close) | None => break,
+                Some(_) => {}
+            }
+        }
+        let _ = left.send(true);
+    });
+    (input, Gone(gone))
+}
+
+/// Settles once the client of a session has gone, see [`watch_session`].
+struct Gone(watch::Receiver<bool>);
+
+impl Gone {
+    async fn wait(&mut self) {
+        // The watch says so before it ends; ending without a word counts the same.
+        let _ = self.0.wait_for(|gone| *gone).await;
+    }
+
+    /// Runs `work` unless the client goes first. Then `work` is dropped, and
+    /// with it whatever it held, as over HTTP when a client disconnects: a
+    /// place in the queue for a slot to plan a fetch in, or the response
+    /// whose closing stops the plan (see [`upload_pack`]'s `Planning`).
+    async fn unless<T>(&mut self, work: impl Future<Output = T>) -> Result<T, Stop> {
+        tokio::select! {
+            out = work => Ok(out),
+            () = self.wait() => Err(Stop::Hangup),
+        }
+    }
+}
+
 async fn run(app: Arc<App>, channel: Channel<Msg>, command: String, key: Option<String>, v2: bool) {
     let started = Instant::now();
-    let (mut read, write) = channel.split();
-    let mut input = read.make_reader();
+    let (read, write) = channel.split();
+    let (mut input, mut gone) = watch_session(read);
     let mut output = write.make_writer();
     let presented = Presented { authorization: None, ssh_key: key.as_deref() };
     // git-lfs asks over SSH where large files go, and for something to show there.
@@ -224,7 +289,7 @@ async fn run(app: Arc<App>, channel: Channel<Msg>, command: String, key: Option<
         return finish(&app, write, output, "lfs-authenticate", outcome, started).await;
     }
     let (service, outcome) = match parse_command(&command) {
-        Some((Service::Upload, path)) => ("upload-pack", upload(&app, presented, path, v2, &mut input, &mut output).await),
+        Some((Service::Upload, path)) => ("upload-pack", upload(&app, presented, path, v2, &mut input, &mut output, &mut gone).await),
         Some((Service::Receive, path)) => ("receive-pack", receive(&app, presented, path, &mut input, &mut output).await),
         None if command.is_empty() => ("other", Err(Stop::Refused("you are signed in, but there is no shell here: use git".into()))),
         None => ("other", Err(Stop::Refused("only git-upload-pack and git-receive-pack are served here".into()))),
@@ -284,7 +349,15 @@ async fn read_request(input: &mut (impl AsyncRead + Unpin)) -> Result<Option<Byt
     }
 }
 
-async fn upload(app: &App, presented: Presented<'_>, path: &str, v2: bool, input: &mut (impl AsyncRead + Unpin), output: &mut (impl AsyncWrite + Unpin)) -> Result<(), Stop> {
+async fn upload(
+    app: &App,
+    presented: Presented<'_>,
+    path: &str,
+    v2: bool,
+    input: &mut (impl AsyncRead + Unpin),
+    output: &mut (impl AsyncWrite + Unpin),
+    gone: &mut Gone,
+) -> Result<(), Stop> {
     let granted = auth::authorize_git(app, presented, repo_name(path)?, Access::Read).await?;
     if app.meta.get_repo(&granted.repo, &RefScope::none()).await.map_err(HttpError::from)?.is_none() {
         return Err(Stop::Refused("repository not found".into()));
@@ -297,24 +370,32 @@ async fn upload(app: &App, presented: Presented<'_>, path: &str, v2: bool, input
     output.write_all(&upload_pack::advertise()).await?;
     output.flush().await?;
     while let Some(request) = read_request(input).await? {
-        match upload_pack::handle(app, &granted.repo, request).await {
-            Ok(body) => {
-                let mut stream = body.into_data_stream();
-                while let Some(chunk) = stream.next().await {
-                    output.write_all(&chunk.map_err(|_| Stop::Hangup)?).await?;
-                }
-                output.flush().await?;
-            }
-            Err(e) => {
-                // Inside the conversation, an error is a packet of its own.
-                let mut packet = Vec::new();
-                pktline::write(&mut packet, format!("ERR {}\n", e.message));
-                output.write_all(&packet).await?;
-                break;
-            }
+        if !gone.unless(answer(app, &granted.repo, request, output)).await?? {
+            break;
         }
     }
     Ok(())
+}
+
+/// Answers one request of a fetch; `false` when that ends the conversation.
+async fn answer(app: &App, repo: &str, request: Bytes, output: &mut (impl AsyncWrite + Unpin)) -> Result<bool, Stop> {
+    match upload_pack::handle(app, repo, request).await {
+        Ok(body) => {
+            let mut stream = body.into_data_stream();
+            while let Some(chunk) = stream.next().await {
+                output.write_all(&chunk.map_err(|_| Stop::Hangup)?).await?;
+            }
+            output.flush().await?;
+            Ok(true)
+        }
+        Err(e) => {
+            // Inside the conversation, an error is a packet of its own.
+            let mut packet = Vec::new();
+            pktline::write(&mut packet, format!("ERR {}\n", e.message));
+            output.write_all(&packet).await?;
+            Ok(false)
+        }
+    }
 }
 
 /// Whether a push's commands are followed by a pack: they are unless all of them delete.
@@ -495,7 +576,12 @@ impl PackEnd {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use strata_store::{CacheConfig, MemoryMetaStore, PackStore};
+
     use super::*;
+    use crate::Options;
 
     #[test]
     fn commands_are_parsed_as_git_sends_them() {
@@ -519,5 +605,77 @@ mod tests {
         pktline::write(&mut update, format!("{zero} {oid} refs/heads/new"));
         pktline::flush(&mut update);
         assert!(brings_a_pack(&update));
+    }
+
+    impl Messages for mpsc::Receiver<ChannelMsg> {
+        async fn next(&mut self) -> Option<ChannelMsg> {
+            self.recv().await
+        }
+    }
+
+    /// Whether `gone` settles within a moment.
+    async fn settles(gone: &mut Gone) -> bool {
+        tokio::time::timeout(Duration::from_millis(100), gone.wait()).await.is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_client_that_has_said_all_it_will_is_still_there_until_it_closes() {
+        let (tx, rx) = mpsc::channel(8);
+        let (mut input, mut gone) = watch_session(rx);
+        tx.send(ChannelMsg::Data { data: Bytes::from_static(b"0000") }).await.unwrap();
+        tx.send(ChannelMsg::Eof).await.unwrap();
+        let mut read = Vec::new();
+        input.read_to_end(&mut read).await.unwrap();
+        assert_eq!(read, b"0000");
+        assert!(!settles(&mut gone).await, "the end of the input is not the client leaving");
+        tx.send(ChannelMsg::Close).await.unwrap();
+        assert!(settles(&mut gone).await);
+
+        // A connection that is lost closes nothing first.
+        let (tx, rx) = mpsc::channel::<ChannelMsg>(8);
+        let (_input, mut gone) = watch_session(rx);
+        assert!(!settles(&mut gone).await);
+        drop(tx);
+        assert!(settles(&mut gone).await);
+    }
+
+    #[tokio::test]
+    async fn a_fetch_whose_client_left_gives_up_its_place_in_the_queue_at_once() {
+        let packs = PackStore::new(Arc::new(object_store::memory::InMemory::new()), CacheConfig::default());
+        let options = Options { max_fetch_plans: 1, fetch_queue: Duration::from_secs(60), ..Options::default() };
+        let app = Arc::new(App::new(Arc::new(MemoryMetaStore::default()), packs, options));
+        app.meta.create_repo("acme/app").await.unwrap();
+        let held = app.fetch_plans.clone().try_acquire_owned().unwrap();
+
+        // A fetch that has to be planned, sent by a client that goes on waiting.
+        let mut request = Vec::new();
+        pktline::write(&mut request, "command=fetch\n");
+        pktline::delim(&mut request);
+        pktline::write(&mut request, format!("want {}\n", "1".repeat(40)));
+        pktline::write(&mut request, "done\n");
+        pktline::flush(&mut request);
+        let (tx, rx) = mpsc::channel(8);
+        tx.send(ChannelMsg::Data { data: request.into() }).await.unwrap();
+        let (mut input, mut gone) = watch_session(rx);
+
+        let fetching = tokio::spawn({
+            let app = app.clone();
+            async move {
+                let presented = Presented { authorization: None, ssh_key: None };
+                let mut output = Vec::new();
+                let outcome = upload(&app, presented, "acme/app.git", true, &mut input, &mut output, &mut gone).await;
+                (outcome, Instant::now())
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!fetching.is_finished(), "the fetch waits for the slot that is held");
+        let left = Instant::now();
+        tx.send(ChannelMsg::Close).await.unwrap();
+        let (outcome, ended) = tokio::time::timeout(Duration::from_secs(5), fetching).await.expect("the fetch gave up").unwrap();
+        assert!(matches!(outcome, Err(Stop::Hangup)));
+        assert!(ended.duration_since(left) < Duration::from_secs(1));
+        // Its place was given up: the slot, once free, is the next one's at once.
+        drop(held);
+        assert!(app.fetch_plans.clone().try_acquire_owned().is_ok());
     }
 }

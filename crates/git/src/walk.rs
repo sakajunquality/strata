@@ -30,6 +30,33 @@ fn check(stop: Stop<'_>) -> Result<()> {
     Ok(())
 }
 
+/// How many commits a walk that reads little else per commit goes through
+/// between two looks at its [`Stop`]: often enough to give up within a
+/// moment, seldom enough that asking costs nothing next to the reads.
+const COMMITS_PER_CHECK: usize = 256;
+
+/// Counts the commits of a walk and asks `stop` every [`COMMITS_PER_CHECK`]
+/// of them, starting with the first.
+struct Every<'a> {
+    stop: Stop<'a>,
+    seen: usize,
+}
+
+impl<'a> Every<'a> {
+    fn new(stop: Stop<'a>) -> Self {
+        Every { stop, seen: 0 }
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        let due = self.seen.is_multiple_of(COMMITS_PER_CHECK);
+        self.seen += 1;
+        if due {
+            check(self.stop)?;
+        }
+        Ok(())
+    }
+}
+
 /// Follows annotated tags from `oid`. Returns the first non-tag object, or
 /// `None` if `oid` is not a tag.
 pub fn peel(src: &dyn ObjectSource, oid: &Oid) -> Result<Option<Oid>> {
@@ -94,13 +121,15 @@ pub fn is_ancestor(src: &dyn ObjectSource, ancestor: &Oid, descendant: &Oid) -> 
 }
 
 /// Collects every commit reachable from `tips` that is present in `src`.
-fn reachable_commits(src: &dyn ObjectSource, tips: &[Oid]) -> Result<HashSet<Oid>> {
+fn reachable_commits(src: &dyn ObjectSource, tips: &[Oid], stop: Stop<'_>) -> Result<HashSet<Oid>> {
     let mut commits = HashSet::new();
     let mut stack = commit_tips(src, tips)?;
+    let mut every = Every::new(stop);
     while let Some(oid) = stack.pop() {
         if !commits.insert(oid) {
             continue;
         }
+        every.tick()?;
         if let Some(commit) = src.commit(&oid)? {
             stack.extend(commit.parents);
         }
@@ -301,15 +330,17 @@ pub struct ShallowPlan {
 
 /// Commits within `limit` steps of `seeds` (a seed is at step 1), and those
 /// among them where history is cut.
-fn depth_limited(src: &dyn ObjectSource, seeds: Vec<Oid>, limit: u32) -> Result<(HashSet<Oid>, HashSet<Oid>)> {
+fn depth_limited(src: &dyn ObjectSource, seeds: Vec<Oid>, limit: u32, stop: Stop<'_>) -> Result<(HashSet<Oid>, HashSet<Oid>)> {
     let mut included = HashSet::new();
     let mut boundary = HashSet::new();
     let mut queue: VecDeque<(Oid, u32)> = seeds.into_iter().map(|oid| (oid, 1)).collect();
+    let mut every = Every::new(stop);
     // Breadth-first, so each commit is first seen at its minimum depth.
     while let Some((oid, depth)) = queue.pop_front() {
         if included.contains(&oid) {
             continue;
         }
+        every.tick()?;
         let Some(commit) = src.commit(&oid)? else { continue };
         included.insert(oid);
         if depth < limit {
@@ -323,14 +354,16 @@ fn depth_limited(src: &dyn ObjectSource, seeds: Vec<Oid>, limit: u32) -> Result<
 
 /// Commits reachable from `tips` that are no older than `since` and not
 /// reachable from `not`, and those among them with an excluded parent.
-fn rev_limited(src: &dyn ObjectSource, tips: Vec<Oid>, since: Option<i64>, not: &[Oid]) -> Result<(HashSet<Oid>, HashSet<Oid>)> {
-    let excluded = reachable_commits(src, not)?;
+fn rev_limited(src: &dyn ObjectSource, tips: Vec<Oid>, since: Option<i64>, not: &[Oid], stop: Stop<'_>) -> Result<(HashSet<Oid>, HashSet<Oid>)> {
+    let excluded = reachable_commits(src, not, stop)?;
     let mut parents_of: HashMap<Oid, Vec<Oid>> = HashMap::new();
     let mut stack = tips;
+    let mut every = Every::new(stop);
     while let Some(oid) = stack.pop() {
         if excluded.contains(&oid) || parents_of.contains_key(&oid) {
             continue;
         }
+        every.tick()?;
         let Some(commit) = src.commit(&oid)? else { continue };
         if since.is_some_and(|since| commit.time < since) {
             continue;
@@ -348,6 +381,12 @@ fn rev_limited(src: &dyn ObjectSource, tips: Vec<Oid>, since: Option<i64>, not: 
 
 /// Works out where history is cut for a shallow fetch of `wants`.
 pub fn plan_shallow(src: &dyn ObjectSource, wants: &[Oid], request: &ShallowRequest) -> Result<ShallowPlan> {
+    plan_shallow_until(src, wants, request, &never)
+}
+
+/// As [`plan_shallow`], giving up once `stop` says so: the history walked
+/// for a deep `deepen`, `deepen-since` or `deepen-not` can be all of it.
+pub fn plan_shallow_until(src: &dyn ObjectSource, wants: &[Oid], request: &ShallowRequest, stop: Stop<'_>) -> Result<ShallowPlan> {
     let client: HashSet<Oid> = request.client_shallow.iter().copied().collect();
     let mut plan = ShallowPlan {
         active: !client.is_empty() || request.deepens(),
@@ -365,11 +404,11 @@ pub fn plan_shallow(src: &dyn ObjectSource, wants: &[Oid], request: &ShallowRequ
         }
         Some(0) => return Err(Error::Request("invalid deepen depth".into())),
         Some(depth) if request.relative => {
-            depth_limited(src, commit_tips(src, &request.client_shallow)?, depth.saturating_add(1))?
+            depth_limited(src, commit_tips(src, &request.client_shallow)?, depth.saturating_add(1), stop)?
         }
-        Some(depth) => depth_limited(src, commit_tips(src, wants)?, depth)?,
+        Some(depth) => depth_limited(src, commit_tips(src, wants)?, depth, stop)?,
         None => {
-            let selected = rev_limited(src, commit_tips(src, wants)?, request.since, &request.not)?;
+            let selected = rev_limited(src, commit_tips(src, wants)?, request.since, &request.not, stop)?;
             if selected.0.is_empty() {
                 return Err(Error::Request("no commits selected for shallow request".into()));
             }

@@ -36,7 +36,8 @@ threads. At most `--max-fetch-plans` fetches (the number of CPUs by default)
 are planned at once; the others wait for a slot, for up to
 `--fetch-queue-secs` (two minutes), and are refused with 503 after that.
 Writing the pack out goes at the pace the client reads and is not limited.
-A plan whose client has hung up stops there, and while one runs the client
+A fetch whose client has hung up, over HTTP or SSH, leaves the queue or stops
+its plan there, the shallow boundary's walk included, and while one runs the client
 gets an empty packet every five seconds, as from git's own
 `uploadpack.keepAlive`, so that nothing in between takes it for dead.
 
