@@ -316,9 +316,17 @@ struct Loading<'a> {
 impl Drop for Loading<'_> {
     fn drop(&mut self) {
         let mut loading = self.loading.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let ours = loading.get(&self.key).is_some_and(|current| Arc::ptr_eq(current, &self.cell));
-        // Held by the map and by this guard alone: nobody else waits.
-        if ours && (self.cell.initialized() || Arc::strong_count(&self.cell) == 2) {
+        // Let go of this guard's hold first, under the lock: two guards
+        // dropped at once would otherwise each see the other's.
+        let cell = std::mem::take(&mut self.cell);
+        let done = loading.get(&self.key).is_some_and(|current| {
+            let ours = Arc::ptr_eq(current, &cell);
+            let loaded = cell.initialized();
+            drop(cell);
+            // Held by the map alone: nobody else waits.
+            ours && (loaded || Arc::strong_count(current) == 1)
+        });
+        if done {
             loading.remove(&self.key);
         }
     }

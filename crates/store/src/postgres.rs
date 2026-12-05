@@ -400,7 +400,12 @@ impl MetaStore for PostgresMetaStore {
             .pool
             .get()
             .await?
-            .query("SELECT repo FROM events GROUP BY repo ORDER BY MAX(id) DESC LIMIT $1", &[&(limit as i64)])
+            .query(
+                // In the feed's order, by transaction then row, as list_events reads it.
+                "SELECT repo FROM (SELECT DISTINCT ON (repo) repo, xid, id FROM events ORDER BY repo, xid DESC, id DESC) latest
+                 ORDER BY xid DESC, id DESC LIMIT $1",
+                &[&(limit as i64)],
+            )
             .await?;
         Ok(rows.iter().map(|r| r.get(0)).collect())
     }
