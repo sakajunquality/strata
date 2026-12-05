@@ -490,7 +490,7 @@ fn brings_a_pack(commands: &[u8]) -> bool {
 
 async fn receive(app: &App, presented: Presented<'_>, path: &str, input: &mut (impl AsyncRead + Unpin), output: &mut (impl AsyncWrite + Unpin)) -> Result<(), Stop> {
     let granted = auth::authorize_git(app, presented, repo_name(path)?, Access::Write).await?;
-    let repo = app.meta.get_repo(&granted.repo, &RefScope::All).await.map_err(HttpError::from)?;
+    let repo = app.meta.get_repo(&granted.repo, &receive_pack::shown(app, false)).await.map_err(HttpError::from)?;
     if repo.is_none() && !app.options.auto_create {
         return Err(Stop::Refused("repository not found".into()));
     }

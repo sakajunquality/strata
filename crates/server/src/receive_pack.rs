@@ -26,6 +26,18 @@ fn capabilities() -> String {
     format!("report-status delete-refs ofs-delta atomic object-format=sha1 agent={AGENT}")
 }
 
+/// The refs a push is shown, see [`crate::Options::push_refs_recent`].
+/// `every`: the client asked for all of them.
+pub(crate) fn shown(app: &App, every: bool) -> RefScope {
+    match app.options.push_refs_recent {
+        Some(recent) if !every => {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            RefScope::UpdatedSince(now.saturating_sub(recent).as_secs() as i64)
+        }
+        _ => RefScope::All,
+    }
+}
+
 /// What opens a push over HTTP.
 pub(crate) fn advertise(repo: Option<&RepoState>) -> Vec<u8> {
     let mut out = Vec::new();
@@ -52,6 +64,7 @@ pub(crate) fn advertise_refs(repo: Option<&RepoState>) -> Vec<u8> {
     out
 }
 
+#[derive(Clone)]
 struct Command {
     old: Oid,
     new: Oid,
@@ -381,6 +394,26 @@ async fn apply(
         return Ok(Some(Err(Rejection::Ref { name: bad.name.clone(), reason: "invalid ref name".into() })));
     }
 
+    // A ref the push was not shown arrives as if it were new. Take it as meant
+    // for the ref as it is: the push may leave it where it is, or fast-forward
+    // it, checked below. Anything else would undo work the client never saw.
+    let mut commands = commands.to_vec();
+    let mut unseen = std::collections::HashSet::new();
+    if app.options.push_refs_recent.is_some() {
+        commands.retain_mut(|c| match repo.refs.get(&c.name) {
+            Some(current) if c.old.is_zero() => {
+                c.old = *current;
+                unseen.insert(c.name.clone());
+                c.new != *current
+            }
+            _ => true,
+        });
+        if commands.is_empty() {
+            return Ok(Some(Ok(())));
+        }
+    }
+    let commands = &commands[..];
+
     // Whoever pushes from a stale view loses to the ref's current value anyway;
     // saying so now saves the work, and the hooks a question about a push that cannot land.
     if let Some(stale) = commands.iter().find(|c| repo.refs.get(&c.name).copied().unwrap_or(Oid::ZERO) != c.old) {
@@ -435,6 +468,11 @@ async fn apply(
         Ok(changes) => changes,
         Err(e) => return Ok(Some(Err(Rejection::All(format!("missing necessary objects: {e}"))))),
     };
+    if let Some((c, _)) = commands.iter().zip(&changes).find(|(c, change)| unseen.contains(&c.name) && **change != "fast-forward") {
+        let reason = "already exists, and this push does not fast-forward it: the server lists only recently changed refs to a push, \
+                      so the client took it for new. To replace or delete it, push over HTTP with the header `Strata-Push-Refs: all`";
+        return Ok(Some(Err(Rejection::Ref { name: c.name.clone(), reason: reason.into() })));
+    }
     let updates: Vec<serde_json::Value> = commands
         .iter()
         .zip(&changes)
