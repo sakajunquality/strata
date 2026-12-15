@@ -13,14 +13,14 @@ bytes.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 object_store = "0.14"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 moka = { version = "0.12", features = ["sync"] }
 tokio-stream = "0.1"
 futures = { version = "0.3", default-features = false, features = ["std"] }
 uuid = { version = "1", features = ["v4"] }
 tracing.workspace = true
 tokio-postgres = { version = "0.7", optional = true }
-deadpool-postgres = { version = "0.14", optional = true }
+deadpool-postgres = { version = "0.15", optional = true }
 tokio-postgres-rustls = { version = "0.14", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
