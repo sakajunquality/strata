@@ -163,7 +163,7 @@ async fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout())).init();
     // Two TLS backends are linked in (by different dependencies); the HTTP
     // and gRPC clients need to be told which one to use.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let args = Args::parse();
     if let Some(url) = &args.public_url {
         // Clients are sent to it for large files and bundles.

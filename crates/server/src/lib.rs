@@ -184,7 +184,7 @@ impl App {
     pub fn with_metrics(meta: Arc<dyn MetaStore>, packs: PackStore, options: Options, metrics: Arc<Metrics>) -> App {
         // Two TLS backends are linked in (by different dependencies); the HTTP
         // and gRPC clients need to be told which one to use.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let decisions = (!options.authz_cache.is_zero())
             .then(|| moka::sync::Cache::builder().max_capacity(100_000).time_to_live(options.authz_cache).build());
         App {
