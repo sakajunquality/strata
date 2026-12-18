@@ -102,6 +102,11 @@ struct Args {
     /// Seconds a fetch waits for a slot to be planned in before it is refused with 503.
     #[arg(long, default_value_t = 120)]
     fetch_queue_secs: u64,
+    /// Show a push only the refs written within this many seconds (and the
+    /// one HEAD points at) instead of every ref. Refs left out can then only
+    /// be fast-forwarded; see the README [default: every ref].
+    #[arg(long, env = "STRATA_PUSH_REFS_RECENT_SECS")]
+    push_refs_recent_secs: Option<u64>,
     /// Memory for cached pack blocks, in MiB.
     #[arg(long, env = "STRATA_BLOCK_CACHE_MB", default_value_t = 1024)]
     block_cache_mb: u64,
@@ -217,6 +222,7 @@ async fn run() -> anyhow::Result<()> {
         event_retention: Duration::from_secs(args.event_retention_secs),
         max_fetch_plans: args.max_fetch_plans.unwrap_or(defaults.max_fetch_plans),
         fetch_queue: Duration::from_secs(args.fetch_queue_secs),
+        push_refs_recent: args.push_refs_recent_secs.map(Duration::from_secs),
         role: match args.role {
             RoleArg::All => Role::All,
             RoleArg::Serve => Role::Serve,

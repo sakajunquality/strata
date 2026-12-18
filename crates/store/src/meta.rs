@@ -37,6 +37,10 @@ pub enum RefScope {
     Names(Vec<String>),
     /// The refs whose names start with one of these.
     Prefixes(Vec<String>),
+    /// The refs created or moved at this time (Unix seconds) or later. A ref
+    /// last written before its store kept these times (or by a node that did
+    /// not keep them) is not among them.
+    UpdatedSince(i64),
 }
 
 impl RefScope {
@@ -45,9 +49,12 @@ impl RefScope {
         RefScope::Names(Vec::new())
     }
 
-    pub fn includes(&self, name: &str) -> bool {
+    /// Whether the ref named `name`, last written at `updated` (Unix
+    /// seconds), is among those selected.
+    pub fn includes(&self, name: &str, updated: i64) -> bool {
         match self {
             RefScope::All => true,
+            RefScope::UpdatedSince(since) => updated >= *since,
             RefScope::Names(names) => names.iter().any(|n| n == name),
             RefScope::Prefixes(prefixes) => prefixes.iter().any(|p| name.starts_with(p.as_str())),
         }
@@ -212,6 +219,8 @@ pub(crate) fn new_repo(name: &str) -> RepoState {
 #[derive(Default)]
 pub struct MemoryMetaStore {
     repos: Mutex<HashMap<String, RepoState>>,
+    /// When each ref was last written, by repository and name.
+    updated: Mutex<HashMap<(String, String), i64>>,
     garbage: Mutex<Vec<(Garbage, i64)>>,
     leases: Mutex<HashMap<String, (String, i64)>>,
     /// Numbered from 1 in the order committed.
@@ -235,7 +244,14 @@ impl MetaStore for MemoryMetaStore {
     async fn get_repo(&self, name: &str, refs: &RefScope) -> Result<Option<RepoState>, MetaError> {
         let repos = self.repos.lock().unwrap();
         let Some(repo) = repos.get(name) else { return Ok(None) };
-        let selected = repo.refs.iter().filter(|(name, _)| **name == repo.head || refs.includes(name)).map(|(name, oid)| (name.clone(), *oid)).collect();
+        let updated = self.updated.lock().unwrap();
+        let written = |name: &String| updated.get(&(repo.name.clone(), name.clone())).copied().unwrap_or(i64::MIN);
+        let selected = repo
+            .refs
+            .iter()
+            .filter(|(name, _)| **name == repo.head || refs.includes(name, written(name)))
+            .map(|(name, oid)| (name.clone(), *oid))
+            .collect();
         Ok(Some(RepoState { refs: selected, ..repo.clone() }))
     }
 
@@ -267,12 +283,21 @@ impl MetaStore for MemoryMetaStore {
         if !txn.ref_updates.is_empty() || txn.set_head.is_some() {
             repo.refs_version += 1;
         }
+        let mut updated = self.updated.lock().unwrap();
         for update in txn.ref_updates {
+            let key = (name.to_string(), update.name.clone());
             match update.new {
-                Some(oid) => repo.refs.insert(update.name, oid),
-                None => repo.refs.remove(&update.name),
+                Some(oid) => {
+                    updated.insert(key, now);
+                    repo.refs.insert(update.name, oid)
+                }
+                None => {
+                    updated.remove(&key);
+                    repo.refs.remove(&update.name)
+                }
             };
         }
+        drop(updated);
         if let Some(pack) = txn.add_pack {
             if !repo.packs.contains(&pack) {
                 repo.packs.push(pack);
@@ -296,6 +321,7 @@ impl MetaStore for MemoryMetaStore {
 
     async fn delete_repo(&self, name: &str) -> Result<bool, MetaError> {
         let Some(repo) = self.repos.lock().unwrap().remove(name) else { return Ok(false) };
+        self.updated.lock().unwrap().retain(|(repo, _), _| repo != name);
         let now = unix_now();
         let pool_id = repo.pool_id;
         self.garbage

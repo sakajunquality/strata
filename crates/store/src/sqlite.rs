@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS refs (
     repo TEXT NOT NULL,
     name TEXT NOT NULL,
     oid  TEXT NOT NULL,
+    -- When the ref was last written, Unix seconds. NULL: before this was kept.
+    updated_at INTEGER,
     PRIMARY KEY (repo, name)
 );
 CREATE TABLE IF NOT EXISTS packs (
@@ -54,6 +56,7 @@ CREATE TABLE IF NOT EXISTS events (
 const MIGRATIONS: &[&str] = &[
     "ALTER TABLE repos ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE repos ADD COLUMN refs_version INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE refs ADD COLUMN updated_at INTEGER",
 ];
 
 impl From<rusqlite::Error> for MetaError {
@@ -114,6 +117,10 @@ fn load_repo(conn: &Connection, name: &str, scope: &RefScope) -> Result<Option<R
     };
     match scope {
         RefScope::All => read("", &[])?,
+        RefScope::UpdatedSince(since) => {
+            let since = since.to_string();
+            read(" AND (name = ?2 OR updated_at >= CAST(?3 AS INTEGER))", &[head.as_str(), since.as_str()])?
+        }
         RefScope::Names(names) => {
             for wanted in names.iter().chain([&head]) {
                 read(" AND name = ?2", &[wanted.as_str()])?;
@@ -205,12 +212,13 @@ impl MetaStore for SqliteMetaStore {
                     return Err(MetaError::Conflict { name: update.name.clone() });
                 }
             }
+            let now = unix_now();
             for update in &txn.ref_updates {
                 match update.new {
                     Some(oid) => tx.execute(
-                        "INSERT INTO refs (repo, name, oid) VALUES (?1, ?2, ?3)
-                         ON CONFLICT (repo, name) DO UPDATE SET oid = excluded.oid",
-                        params![name, update.name, oid.to_string()],
+                        "INSERT INTO refs (repo, name, oid, updated_at) VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT (repo, name) DO UPDATE SET oid = excluded.oid, updated_at = excluded.updated_at",
+                        params![name, update.name, oid.to_string(), now],
                     )?,
                     None => tx.execute("DELETE FROM refs WHERE repo = ?1 AND name = ?2", params![name, update.name])?,
                 };
@@ -360,5 +368,31 @@ mod tests {
     #[tokio::test]
     async fn conforms() {
         crate::conformance::check(Arc::new(SqliteMetaStore::open(":memory:").unwrap())).await;
+    }
+
+    /// Refs kept before their write times were are as old as can be.
+    #[tokio::test]
+    async fn refs_from_before_write_times_are_old() {
+        let path = std::env::temp_dir().join(format!("strata-meta-{}.db", uuid::Uuid::new_v4().simple()));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE repos (name TEXT PRIMARY KEY, pool_id TEXT NOT NULL, head TEXT NOT NULL);
+                 CREATE TABLE refs (repo TEXT NOT NULL, name TEXT NOT NULL, oid TEXT NOT NULL, PRIMARY KEY (repo, name));
+                 INSERT INTO repos VALUES ('r', 'p', 'refs/heads/main');",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO refs VALUES ('r', 'refs/heads/old', ?1)", [Oid::ZERO.to_string().replace('0', "1")]).unwrap();
+        }
+        let store = SqliteMetaStore::open(&path).unwrap();
+        let now = unix_now();
+        let store = &store;
+        let read = |since| async move { store.get_repo("r", &RefScope::UpdatedSince(since)).await.unwrap().unwrap().refs.into_keys().collect::<Vec<_>>() };
+        assert!(read(now - 60).await.is_empty());
+        assert!(read(i64::MIN).await.is_empty());
+        assert_eq!(store.get_repo("r", &RefScope::All).await.unwrap().unwrap().refs.len(), 1);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 }

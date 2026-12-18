@@ -70,6 +70,28 @@ listed, the ones a push updates, the one a revision names. A repository with
 hundreds of thousands of refs answers as fast as one with ten, except where
 every ref is asked for.
 
+A push is the exception: git's push protocol opens with every ref, however
+few the push changes, and with tens of thousands of branches that list is
+most of a small push (7,000 branches make it about 540 KB). With
+`--push-refs-recent-secs`, a push is shown only the refs written within that
+many seconds, and the one HEAD points at. The client takes a ref it was not
+shown for new, and Strata takes such a push as meant for the ref as it is:
+one that leaves it where it is (`git push --tags` again, say) or
+fast-forwards a branch goes through; anything else is refused, a tag that
+moves at all included, since it would replace work the client never saw.
+For the same reason a `--force-with-lease` that expects a ref not to exist
+cannot be told from such a push, and fast-forwards a ref that does. So git refuses on its own to delete such
+a ref, and `--force` and `--force-with-lease` do not replace it. A client
+that needs to, over HTTP, asks for every ref with
+`git -c http.extraHeader="Strata-Push-Refs: all" push ...`; over SSH there
+is no way to ask. This is about what git shows, not who may do what: a
+client that sends a ref's current value may still replace it, as with
+`--force-with-lease`; the pre-receive hook decides that. Refs written before
+Strata kept these times, or by a node that does not keep them, count as old.
+Turn it on for every node at once, and only once every node runs a version
+that has it: a push shown the short list and answered by a node without it
+is refused. Off by default.
+
 Compaction runs behind pushes (`--compact-at`). It merges the smallest packs
 so that pack sizes stay in geometric progression, which keeps the pack count
 logarithmic while rewriting the bulk of a repository only rarely. Every merged
