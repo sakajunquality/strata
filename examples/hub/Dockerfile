@@ -17,7 +17,7 @@ RUN bun run build
 # What the server needs at run time, without the UI's build tools.
 RUN rm -rf node_modules && bun install --frozen-lockfile --production
 
-FROM litestream/litestream@sha256:0ba1cdbb2d0be8876e27b1e646dc031309b7e3928e0ed91503ebaa73ff7e2c5d AS litestream
+FROM litestream/litestream@sha256:13ad722125cd60391a24fc762fca52edcfe5b57330f4f16e94af0ea1f8b071fe AS litestream
 
 FROM oven/bun:1-slim
 # git fetches mirrors; certificates are for Strata, sign-in providers and webhooks over TLS.
